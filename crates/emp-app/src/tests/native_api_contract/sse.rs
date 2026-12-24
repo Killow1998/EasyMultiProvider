@@ -141,10 +141,7 @@ fn assert_native_sse_activity_settlement(subscription: bool) {
     let request_id = &crate::tests::internal_events_contract::last_request_id(&server.state);
     assert_eq!(observed.headers["chatgpt-account-id"], expected_account);
 
-    db.busy_timeout(Duration::ZERO).unwrap();
     let write_lock = lock_settlement_writes(&mut db);
-    let reader = rusqlite::Connection::open(root.join("state/usage.sqlite3")).unwrap();
-    let commit_lock = reader.unchecked_transaction().unwrap();
     let receipt_exists = |connection: &rusqlite::Connection| {
         connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM call_records WHERE request_id=?)",
@@ -152,17 +149,18 @@ fn assert_native_sse_activity_settlement(subscription: bool) {
             |row| row.get::<_, bool>(0),
         )
     };
-    assert!(!receipt_exists(&commit_lock).unwrap());
+    assert!(!receipt_exists(&write_lock).unwrap());
     let mut upstream = deadline.io(upstream);
     upstream.write_all(SSE_UPSTREAM_HEAD).unwrap();
     write!(upstream, "data: {terminal}\n\n").unwrap();
-    write_lock.rollback().unwrap();
-
     wait_for(&deadline, || {
-        receipt_exists(&db).is_err_and(|error| {
-            error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-        })
+        server.state.backend.diagnostics.snapshot()["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["request_id"] == request_id.as_str())
     });
+    assert!(!receipt_exists(&write_lock).unwrap());
     let mut events = subscribe_quota_events(&server, &session);
     let matching_request = |row: &&Value| row["request_id"] == request_id.as_str();
     let blocked = next_activity_snapshot(&mut events, |_| true);
@@ -176,7 +174,7 @@ fn assert_native_sse_activity_settlement(subscription: bool) {
         activity["state"], "active",
         "activity ended while the SQLite commit was blocked"
     );
-    commit_lock.commit().unwrap();
+    write_lock.commit().unwrap();
 
     let snapshot = next_activity_snapshot(&mut events, |value| {
         value["requests"]

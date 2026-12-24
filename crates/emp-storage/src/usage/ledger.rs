@@ -11,7 +11,6 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
 
 #[derive(Debug)]
 pub struct UsageError;
@@ -32,7 +31,10 @@ impl From<std::io::Error> for UsageError {
     }
 }
 mod affinity;
+pub use affinity::AggregateBinding;
 mod calls;
+mod database;
+pub use database::{USAGE_DATABASE_COMPANIONS, USAGE_DATABASE_NAME, backup_usage_database};
 mod team;
 pub use calls::CallFilter;
 mod identities;
@@ -61,11 +63,10 @@ fn chart_bucket(span: f64) -> f64 {
 }
 
 pub struct UsageLedger {
-    path: PathBuf,
+    paths: Arc<database::Paths>,
     pub prices: Arc<PriceCatalog>,
-    lock: Mutex<()>,
+    writer: Mutex<Option<database::Database>>,
     reports: read_cache::ReadCache,
-    initialized: AtomicBool,
     write_error: AtomicBool,
 }
 
@@ -90,16 +91,6 @@ const INDEXES:&str="CREATE INDEX IF NOT EXISTS usage_match ON usage_events(match
     OR (SELECT COUNT(*) FROM usage_events r WHERE r.origin='realtime' AND r.match_key=h.match_key)
      < (SELECT COUNT(*) FROM usage_events p WHERE p.origin='history' AND p.match_key=h.match_key
         AND (p.observed_at<h.observed_at OR (p.observed_at=h.observed_at AND p.id<=h.id)));";
-fn private(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
 fn sql(value: &Value) -> SqlValue {
     match value {
         Value::Null => SqlValue::Null,
@@ -127,6 +118,7 @@ fn records_usage(event: &Value) -> bool {
         operation,
         "responses"
             | "compact"
+            | "history_summary"
             | "image_generation"
             | "image_edit"
             | "agent_task_recovery"
@@ -143,45 +135,57 @@ fn records_usage(event: &Value) -> bool {
 impl UsageLedger {
     pub fn new(path: PathBuf, prices: Arc<PriceCatalog>) -> Self {
         Self {
-            path,
+            paths: Arc::new(database::Paths::new(path)),
             prices,
-            lock: Mutex::default(),
+            writer: Mutex::default(),
             reports: read_cache::ReadCache::default(),
-            initialized: AtomicBool::new(false),
             write_error: AtomicBool::new(false),
         }
     }
-    fn connect(&self) -> Result<Connection> {
-        let parent = self.path.parent().ok_or(UsageError)?;
-        let existed = parent.exists();
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        if !existed {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    fn database<'a>(
+        &self,
+        writer: &'a mut Option<database::Database>,
+    ) -> Result<&'a mut database::Database> {
+        let files = self.paths.inspect()?;
+        if let Some(database) = writer.as_ref()
+            && database.files != files
+        {
+            if !database.files.replaced_by(&files) {
+                return Err(UsageError);
+            }
+            *writer = None;
         }
-        #[cfg(not(unix))]
-        let _ = existed;
-        if self.path.is_symlink() {
-            return Err(UsageError);
+        if writer.is_none() {
+            *writer = Some(database::Database::writer(
+                self.paths.clone(),
+                |connection| self.initialize(connection),
+            )?);
         }
-        let mut connection = Connection::open(&self.path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        if self.initialized.load(Ordering::Acquire) {
-            return Ok(connection);
-        }
+        Ok(writer.as_mut().unwrap())
+    }
+
+    fn write<T>(&self, operation: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+        operation(&mut self.database(&mut writer)?.connection)
+    }
+
+    fn reader(&self) -> Result<database::Database> {
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+        self.database(&mut writer)?.reader()
+    }
+
+    fn initialize(&self, connection: &mut Connection) -> Result<()> {
         connection.execute_batch(CREATE)?;
-        let columns = rows(&connection, "PRAGMA table_info(usage_events)", &[])?;
+        let columns = rows(connection, "PRAGMA table_info(usage_events)", &[])?;
         if !columns.iter().any(|row| row["name"] == "origin") {
             if connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM usage_events LIMIT 1)",
                 [],
                 |row| row.get::<_, bool>(0),
             )? {
-                let backup = self.path.with_extension("pre-v011.sqlite3");
-                if !backup.exists() {
-                    connection.backup(rusqlite::MAIN_DB, &backup, None)?;
-                    private(&backup)?;
+                let backup = self.paths.main.with_extension("pre-v011.sqlite3");
+                if !backup.try_exists()? {
+                    database::backup(connection, &backup)?;
                 }
             }
             let tx = connection.transaction()?;
@@ -198,14 +202,12 @@ impl UsageLedger {
             tx.commit()?;
         }
         connection.execute_batch(INDEXES)?;
-        calls::initialize(&connection)?;
-        identities::initialize(&connection)?;
-        sessions::initialize(&connection)?;
-        calls::restore_memory_usage(self, &mut connection)?;
-        report_hours::initialize(&connection)?;
-        private(&self.path)?;
-        self.initialized.store(true, Ordering::Release);
-        Ok(connection)
+        calls::initialize(connection)?;
+        identities::initialize(connection)?;
+        sessions::initialize(connection)?;
+        calls::restore_auxiliary_usage(self, connection)?;
+        report_hours::initialize(connection)?;
+        Ok(())
     }
     fn prepare_usage(&self, event: &Value) -> Result<UsageEntry> {
         let response = event
@@ -246,12 +248,12 @@ impl UsageLedger {
         }
         let result = (|| -> Result<()> {
             let usage = self.prepare_usage(event)?;
-            let _guard = self.lock.lock().map_err(|_| UsageError)?;
-            let mut connection = self.connect()?;
-            let transaction = connection.transaction()?;
-            insert_usage(&transaction, event, observed, &usage)?;
-            transaction.commit()?;
-            Ok(())
+            self.write(|connection| {
+                let transaction = connection.transaction()?;
+                insert_usage(&transaction, event, observed, &usage)?;
+                transaction.commit()?;
+                Ok(())
+            })
         })();
         if result.is_err() {
             self.write_error.store(true, Ordering::Release);
@@ -269,22 +271,22 @@ impl UsageLedger {
             let request_id = calls::request_id(event, started, finished)?;
             let usage = self.prepare_usage(event);
             let usage = if billable { Some(usage?) } else { usage.ok() };
-            let _guard = self.lock.lock().map_err(|_| UsageError)?;
-            let mut connection = self.connect()?;
-            let transaction = connection.transaction()?;
-            if let Some(usage) = usage.as_ref().filter(|_| billable) {
-                insert_usage(&transaction, event, observed, usage)?;
-            }
-            Self::insert_call(
-                &transaction,
-                event,
-                request_id,
-                started,
-                finished,
-                usage.as_ref(),
-            )?;
-            transaction.commit()?;
-            Ok(())
+            self.write(|connection| {
+                let transaction = connection.transaction()?;
+                if let Some(usage) = usage.as_ref().filter(|_| billable) {
+                    insert_usage(&transaction, event, observed, usage)?;
+                }
+                Self::insert_call(
+                    &transaction,
+                    event,
+                    request_id,
+                    started,
+                    finished,
+                    usage.as_ref(),
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
         })();
         if billable && result.is_err() {
             self.write_error.store(true, Ordering::Release);
@@ -293,9 +295,10 @@ impl UsageLedger {
     }
     pub fn history_checkpoint(&self, path: &str) -> Result<Option<Value>> {
         use rusqlite::OptionalExtension;
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
         let raw: Option<String> = self
-            .connect()?
+            .database(&mut writer)?
+            .reader()?
             .query_row(
                 "SELECT checkpoint FROM usage_files WHERE path=?",
                 [path],
@@ -315,18 +318,18 @@ impl UsageLedger {
             .iter()
             .map(|(event, _)| self.prepare_usage(event))
             .collect::<Result<Vec<_>>>()?;
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        let mut connection = self.connect()?;
-        let transaction = connection.transaction()?;
-        for (usage, (event, observed)) in usage.iter().zip(events) {
-            insert_usage(&transaction, event, *observed, usage)?;
-        }
-        transaction.execute(
-            "INSERT OR REPLACE INTO usage_files VALUES (?,?)",
-            params![path, python_json(checkpoint, true)],
-        )?;
-        transaction.commit()?;
-        Ok(())
+        self.write(|connection| {
+            let transaction = connection.transaction()?;
+            for (usage, (event, observed)) in usage.iter().zip(events) {
+                insert_usage(&transaction, event, *observed, usage)?;
+            }
+            transaction.execute(
+                "INSERT OR REPLACE INTO usage_files VALUES (?,?)",
+                params![path, python_json(checkpoint, true)],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
     }
     pub fn price_pending(&self, stop: &AtomicBool) {
         if self.price_pending_inner(stop).is_err() {
@@ -335,15 +338,15 @@ impl UsageLedger {
     }
     fn price_pending_inner(&self, stop: &AtomicBool) -> Result<()> {
         while !stop.load(Ordering::Acquire) {
-            let _guard = self.lock.lock().map_err(|_| UsageError)?;
-            if let Err(error) = self.path.symlink_metadata()
+            let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+            if let Err(error) = self.paths.main.symlink_metadata()
                 && error.kind() == std::io::ErrorKind::NotFound
             {
                 return Ok(());
             }
-            let mut connection = self.connect()?;
+            let connection = &mut self.database(&mut writer)?.connection;
             let pending = rows(
-                &connection,
+                connection,
                 "SELECT * FROM usage_events WHERE price_issue IN ('unknown_model','missing_rate','unknown_tier') AND (cost_nanos IS NULL OR cost_nanos=0) AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND price_revision != ? LIMIT 200",
                 &[SqlValue::Text(self.prices.revision())],
             )?;

@@ -61,6 +61,8 @@ fn reply(upstream: &Upstream, wire: &str, streaming: bool, answer: &str) {
 #[test]
 fn gemini_and_vertex_complete_and_sse_keep_paths_auth_models_text_and_usage() {
     let upstream = Upstream::start();
+    let catalog = Upstream::start();
+    catalog.reply_json(&json!({"models":[]}));
     let oauth = Upstream::start();
     oauth.reply_json(
         &json!({"access_token": "fixture-oauth-token", "token_type": "Bearer", "expires_in": 3600}),
@@ -139,7 +141,7 @@ fn gemini_and_vertex_complete_and_sse_keep_paths_auth_models_text_and_usage() {
         })
         .collect();
     workspace.write_config(json!({"providers": providers, "models": models,
-        "codex_base_url": upstream.base_url()}));
+        "codex_base_url": catalog.base_url()}));
     let mut command = workspace.command();
     command
         .args(workspace.serve_arguments())

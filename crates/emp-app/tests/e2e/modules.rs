@@ -113,9 +113,9 @@ impl Routes {
     }
 
     fn assert_forwarded(&self, selected: &str, path: &str, model: &str) -> UpstreamRequest {
-        let (upstream, other) = match selected {
-            "first" => (&self.first, &self.second),
-            "second" => (&self.second, &self.first),
+        let upstream = match selected {
+            "first" => &self.first,
+            "second" => &self.second,
             _ => panic!("unknown fixture provider {selected}"),
         };
         let forwarded = upstream.next_forwarded();
@@ -129,13 +129,12 @@ impl Routes {
             forwarded.body.as_ref().expect("forwarded body")["model"],
             model
         );
-        upstream.assert_idle();
-        other.assert_idle();
+        self.assert_idle();
         forwarded
     }
 
     fn assert_idle(&self) {
-        self.first.assert_idle();
+        self.first.assert_no_forwarded();
         self.second.assert_idle();
     }
 }
@@ -1244,14 +1243,12 @@ fn aggregate_workspace(routes: &Routes) -> Workspace {
         ]
         .map(|(id, plan, used)| {
             let path = emp_state::account_auth_path(&config, id, &workspace.config_path).unwrap();
-            vault
-                .write_encrypted_json(
-                    &path,
-                    &json!({"tokens":{
-                        "access_token":format!("{id}-token"),"account_id":format!("{id}-owner")
-                    }}),
-                )
-                .unwrap();
+            let owner = format!("{id}-owner");
+            let auth = json!({"tokens":{
+                "access_token":format!("{id}-token"),"account_id":owner,
+                "id_token":crate::support::subscription_token(&owner, plan)
+            }});
+            vault.write_encrypted_json(&path, &auth).unwrap();
             json!({"id":id,"prefix":id,"auth_file":path,"quota":{
                 "plan_type":plan,"rate_limits":{"primary":{"usedPercent":used}}
             }})

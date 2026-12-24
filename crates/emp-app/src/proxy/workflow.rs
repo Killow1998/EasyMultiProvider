@@ -61,7 +61,10 @@ impl<'a> ContextPreparation<'a> {
             state,
             route,
             headers,
-            budget: WindowBudget::default(),
+            budget: WindowBudget {
+                answer_pending: observation.preparing_first_response(),
+                ..WindowBudget::default()
+            },
         }
     }
 

@@ -1,3 +1,4 @@
+mod login;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod memory;
 mod resources;
@@ -98,32 +99,58 @@ pub(crate) fn after_ready(
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Launch {
+    Server,
+    Desktop,
+    CustomDesktop,
+    Login,
+}
+
+impl Launch {
+    pub(crate) fn opens_browser(self) -> bool {
+        matches!(self, Self::Desktop | Self::CustomDesktop)
+    }
+}
+
 pub(crate) fn run_server(
     config: Option<&Path>,
     host: IpAddr,
     port: u16,
-    open_browser: bool,
+    launch: Launch,
 ) -> Result<(), AppError> {
     let markers = consume_startup_markers();
     let config_path = config
         .map(Path::to_path_buf)
         .unwrap_or_else(emp_state::config_path);
+    let updating = markers.ready_path.is_some() || markers.rolled_back;
+    let resume = login::LoginItem::for_launch(launch, updating, &config_path);
+    if launch == Launch::Login && !resume.as_ref().is_some_and(login::LoginItem::registered) {
+        return Ok(());
+    }
     let (server, signals) = ServerHandle::start_with_config_options_and_browser(
         host,
         port,
         &config_path,
         "codex",
         emp_state::config::configured_codex_home().join("auth.json"),
-        open_browser,
-        markers.clone(),
+        launch != Launch::Server,
+        markers,
     )?;
-    run_started_server(server, open_browser, markers, signals)
+    if launch == Launch::Desktop
+        && !updating
+        && let Some(item) = &resume
+    {
+        item.register(&server.state);
+    }
+    run_started_server(server, launch, resume, updating, signals)
 }
 
 fn run_started_server(
     server: ServerHandle,
-    open_browser: bool,
-    markers: UpdateStartupMarkers,
+    launch: Launch,
+    resume: Option<login::LoginItem>,
+    updating: bool,
     signals: signals::ExitSignals,
 ) -> Result<(), AppError> {
     let pending = server.state.lifecycle.updates().manager.startup_pending();
@@ -150,11 +177,11 @@ fn run_started_server(
         );
         let bootstrap_url = server.bootstrap_url();
         println!("Open in browser: {bootstrap_url}");
-        let initial_launch = markers.ready_path.is_none() && !markers.rolled_back;
-        if open_browser && initial_launch && !crate::cli::desktop::open_browser(&bootstrap_url) {
+        if launch.opens_browser() && !updating && !crate::cli::desktop::open_browser(&bootstrap_url)
+        {
             println!("Browser did not open automatically; use the URL above.");
         }
-        if !(open_browser && crate::tray::wait(Arc::clone(&server.state))) {
+        if launch == Launch::Server || !crate::tray::wait(Arc::clone(&server.state)) {
             server.state.wait_for_shutdown().await;
         }
         signals.external_exit()
@@ -163,6 +190,17 @@ fn run_started_server(
         || !external_exit && server.state.lifecycle.updates().snapshot().state == "installing";
     if handoff {
         restore.disarm();
+    }
+    let user_quit = server
+        .state
+        .lifecycle
+        .user_quit
+        .load(std::sync::atomic::Ordering::Acquire);
+    if user_quit
+        && !handoff
+        && let Some(item) = resume
+    {
+        item.remove();
     }
     let cleanup = server.shutdown_with_handoff(handoff, || drop(signals));
     restore.disarm();

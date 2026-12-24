@@ -1,6 +1,6 @@
 //! Official provider balances. Reads never run on the inference or startup path.
 mod adapters;
-use crate::app::ServerState;
+use crate::{app::ServerState, services::feedback::Cause};
 use adapters::{Balance, official};
 use emp_state::provider_api_key;
 use serde::Serialize;
@@ -18,6 +18,8 @@ struct Observation {
     started: Instant,
     observed_at: f64,
     balance: Option<Balance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_at: Option<f64>,
     error_code: Option<&'static str>,
 }
 
@@ -67,7 +69,14 @@ pub(crate) fn snapshot(state: &ServerState, config: &Value) -> Value {
     Value::Object(results)
 }
 
-pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Value> {
+pub(crate) fn refresh(
+    state: &ServerState,
+    id: &str,
+    force: bool,
+    request_id: Option<&str>,
+) -> Option<Value> {
+    let feedback = &state.backend.diagnostics.feedback;
+    let epoch = feedback.epoch();
     let started = Instant::now();
     let provider = {
         let config = state.backend.configuration.read().ok()?;
@@ -110,13 +119,8 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
             .unwrap_or(Err("balance_timeout"))
         })
     };
-    let observation = Observation {
-        started,
-        observed_at: crate::util::system_now(),
-        balance: result.as_ref().ok().cloned(),
-        error_code: result.err(),
-    };
-    {
+    let observed_at = crate::util::system_now();
+    let observation = {
         let mut cache = state
             .backend
             .provider_balances
@@ -128,8 +132,30 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
         {
             return Some(json!({"identity":identity,"observation":newer}));
         }
+        let previous = cache.get(&identity);
+        let (balance, balance_at, error_code) = match result {
+            Ok(balance) => (Some(balance), None, None),
+            Err(code) => (
+                previous.and_then(|entry| entry.balance.clone()),
+                previous.and_then(|entry| {
+                    entry
+                        .balance
+                        .as_ref()
+                        .map(|_| entry.balance_at.unwrap_or(entry.observed_at))
+                }),
+                Some(code),
+            ),
+        };
+        let observation = Observation {
+            started,
+            observed_at,
+            balance,
+            balance_at,
+            error_code,
+        };
         cache.insert(identity.clone(), observation.clone());
-    }
+        observation
+    };
     state.backend.diagnostics.journal.event(
         if observation.error_code.is_some() {
             "warning"
@@ -139,5 +165,22 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
         "provider_balance_refresh",
         &json!({"provider_id":id,"error_code":observation.error_code}),
     );
+    if let Some(epoch) = epoch {
+        let cause = observation.error_code.map(|code| match code {
+            "balance_timeout" | "balance_connection_failed" => Cause::Network,
+            "balance_key_missing" => Cause::Expected,
+            "balance_access_denied" => Cause::SignInRequired,
+            "balance_rate_limited" => Cause::QuotaExhausted,
+            _ => Cause::Unexpected,
+        });
+        let subject = state.backend.diagnostics.journal.pseudonym(&identity);
+        feedback.observe_balance(
+            epoch,
+            request_id,
+            &subject,
+            cause,
+            started.elapsed().as_millis() as u64,
+        );
+    }
     Some(json!({"identity":identity,"observation":observation}))
 }

@@ -67,6 +67,7 @@ function createManagementClient({tr, fetch, storage, window}) {
     const text = await response.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_) { data = {error:{message:text || tr("core.the_server_returned_an_invalid_response")}}; }
+    const feedbackIssue = response.headers.get('X-EMP-Feedback-Ref');
     if (!response.ok) {
       const session = response.status === 401 && SESSION_ERRORS.includes(data.error?.message);
       if (session) clearSessionToken();
@@ -74,9 +75,11 @@ function createManagementClient({tr, fetch, storage, window}) {
       error.session = session;
       error.payload = data;
       error.status = response.status;
+      if (feedbackIssue) error.feedbackIssue = feedbackIssue;
       error.message = upstreamErrorText(error, error.message);
       throw error;
     }
+    if (feedbackIssue && data && typeof data === 'object') Object.defineProperty(data,'feedbackIssue',{value:feedbackIssue});
     return data;
   }
   async function establishSession() {

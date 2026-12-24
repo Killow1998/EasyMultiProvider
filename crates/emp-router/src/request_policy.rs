@@ -87,7 +87,14 @@ pub(super) fn body_with_supported_effort<'a>(
                 .iter()
                 .any(|level| level.as_str() == Some("persistent"))
         });
-    let unsupported = model.get("supports_reasoning").and_then(Value::as_bool) == Some(false)
+    let support = model.get("supports_reasoning").and_then(Value::as_bool);
+    let undeclared = route.protocol == Protocol::ChatCompletions
+        && model.get("_emp_codex_effort") == Some(&Value::Bool(true))
+        && support.is_none()
+        && levels.is_none_or(Vec::is_empty)
+        && effort.is_string();
+    let unsupported = undeclared
+        || support == Some(false)
         || levels.is_some_and(|levels| {
             !levels.is_empty() && !levels.contains(effort) && !persistent_alias
         });

@@ -351,7 +351,7 @@ fn thread_failure_rolls_back_before_ready(test: &str, prices: bool) {
                 Some(&root.join("config.json")),
                 "127.0.0.1".parse().unwrap(),
                 0,
-                false,
+                crate::lifecycle::Launch::Server,
             );
             assert!(
                 matches!(result, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)

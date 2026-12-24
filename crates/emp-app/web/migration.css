@@ -2,7 +2,7 @@
 .modal:has(#shadow_migration){max-height:100%}
 .modal:has(#migration_chooser,#lan_code,#shadow_migration_file)>.modal-actions{display:none}
 .migration-import-form{max-width:520px;margin:0 auto;padding:4px 0}
-.migration-import-form>label{margin:20px 0;font-size:13px;color:var(--text)}
+.migration-import-form>.migration-field{margin:20px 0;font-size:13px;color:var(--text)}
 .migration-import-form input{display:block;margin-top:8px}
 .migration-import-form input[type=file]{padding:6px;color:var(--muted);font-size:12px}
 .migration-import-form input::file-selector-button{padding:7px 12px;margin-right:12px;border:1px solid var(--border-strong);border-radius:4px;background:var(--panel);color:var(--text);cursor:pointer}

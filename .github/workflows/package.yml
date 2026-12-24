@@ -96,6 +96,8 @@ jobs:
         if: matrix.lane == 'core'
         env:
           EMP_FROZEN_API2_RELEASE: v0.16.7
+          EMP_FEEDBACK_URL: https://emp-feedback.pages.dev
+          EMP_FEEDBACK_RECIPIENT: age1crsjm0xxezdnzzurhm06jxex82ggxpt7yfkrhjp9duu2ve2hv9eq3mt8ps
         run: cargo +1.93.1 xtask package
 
       - name: Build and probe the standalone Team server

@@ -280,6 +280,14 @@ impl ServerHandle {
             }
         };
         diagnostics.journal.attach(Arc::clone(&owner));
+        let new_install = web_session_path(&config_path).is_ok_and(|path| !path.exists());
+        if diagnostics.feedback.initialize(new_install).is_err() {
+            diagnostics.journal.event(
+                "warning",
+                "feedback_storage_unavailable",
+                &serde_json::Value::Null,
+            );
+        }
         let diagnostics = Arc::new(diagnostics);
         let context = StartupContext {
             config_path: &config_path,

@@ -1,5 +1,12 @@
 //! Move configuration, state and referenced files to the desktop directory;
 //! replaced files go to a sibling backup whose path is printed; failures restore the target.
+#[cfg(windows)]
+use crate::startup_recovery::MASTER_KEY_FILENAME;
+use emp_state::filesystem::{create_private_directory, write_new_private_file};
+use emp_state::usage::ledger::{
+    USAGE_DATABASE_COMPANIONS, USAGE_DATABASE_NAME, backup_usage_database,
+};
+use emp_storage::diagnostics::ServiceOwner;
 use serde_json::Value;
 use std::fs;
 use std::io;
@@ -38,7 +45,7 @@ fn copy_entry(source: &Path, destination: &Path) -> io::Result<()> {
 
 struct Migration {
     source_root: PathBuf,
-    target_root: PathBuf,
+    target_config_root: PathBuf,
     stage: PathBuf,
 }
 
@@ -71,7 +78,7 @@ impl Migration {
         }
         if raw.is_absolute() {
             Ok(Value::String(
-                self.target_root
+                self.target_config_root
                     .join(relative)
                     .to_string_lossy()
                     .into_owned(),
@@ -99,14 +106,6 @@ impl Migration {
         }
         Ok(())
     }
-}
-
-fn private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    io::Write::write_all(&mut options.open(path)?, contents)
 }
 
 /// Runs the migration and returns the backup directory when anything was replaced.
@@ -152,9 +151,10 @@ pub(crate) fn migrate(source_config: &Path, target_config: &Path) -> io::Result<
     let stage = tempfile::Builder::new()
         .prefix(".emp-migration-")
         .tempdir_in(&target_root)?;
+    create_private_directory(stage.path()).map_err(io::Error::other)?;
     let migration = Migration {
         source_root: source_root.clone(),
-        target_root: target_root.clone(),
+        target_config_root: emp_state::config::resolve_user_path(target_parent),
         stage: stage.path().to_owned(),
     };
     let state_source = source_root.join("state");
@@ -163,7 +163,31 @@ pub(crate) fn migrate(source_config: &Path, target_config: &Path) -> io::Result<
             return Err(invalid("the source state directory is a symbolic link"));
         }
         if metadata.is_dir() {
-            copy_entry(&state_source, &stage.path().join("state"))?;
+            let state_stage = stage.path().join("state");
+            fs::create_dir(&state_stage)?;
+            backup_usage_database(
+                &state_source.join(USAGE_DATABASE_NAME),
+                &state_stage.join(USAGE_DATABASE_NAME),
+            )?;
+            for entry in fs::read_dir(&state_source)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name != ServiceOwner::LOCK_FILENAME
+                    && name != USAGE_DATABASE_NAME
+                    && !USAGE_DATABASE_COMPANIONS.iter().any(|file| name == *file)
+                {
+                    let staged_path = state_stage.join(&name);
+                    copy_entry(&entry.path(), &staged_path)?;
+                    #[cfg(windows)]
+                    if name == MASTER_KEY_FILENAME {
+                        let (key, _) = emp_state::filesystem::open_regular(&staged_path)?
+                            .ok_or_else(|| invalid("the staged master key is missing"))?;
+                        emp_state::filesystem::set_private_file_mode(&key, 0o600)
+                            .map_err(io::Error::other)?;
+                    }
+                }
+            }
+            fs::set_permissions(state_stage, metadata.permissions())?;
         }
     }
     migration.rewrite(&mut config)?;
@@ -199,7 +223,7 @@ pub(crate) fn migrate(source_config: &Path, target_config: &Path) -> io::Result<
             fs::rename(path, &destination)?;
             published.push(destination);
         }
-        private_file(&target_config, &rendered)?;
+        write_new_private_file(&target_config, &rendered).map_err(io::Error::other)?;
         published.push(target_config.clone());
         Ok(())
     })();
@@ -225,6 +249,8 @@ pub(crate) fn migrate(source_config: &Path, target_config: &Path) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup_recovery::MASTER_KEY_FILENAME;
+    use emp_state::VaultStore;
     use serde_json::json;
 
     fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -250,7 +276,7 @@ mod tests {
         let (_root, source, target) = setup();
         let backup = migrate(&source.join("config.json"), &target.join("config.json")).unwrap();
         assert_eq!(backup, None);
-        let target = target.canonicalize().unwrap();
+        let target = emp_state::config::resolve_user_path(&target);
         let config: Value =
             serde_json::from_slice(&fs::read(target.join("config.json")).unwrap()).unwrap();
         assert_eq!(
@@ -315,6 +341,74 @@ mod tests {
         );
         assert!(!target.join("state/old").exists());
         assert!(target.join("state/secrets/key.enc").is_file());
+    }
+
+    #[test]
+    fn migration_copies_committed_wal_rows_and_keeps_the_prior_destination() {
+        let (_root, source, target) = setup();
+        let source_owner = ServiceOwner::acquire(&source.join("state")).unwrap();
+        let original_vault =
+            VaultStore::from_sources(None, &source.join("state").join(MASTER_KEY_FILENAME))
+                .unwrap();
+        original_vault
+            .write_encrypted_text(
+                &source.join("state/secrets/migration-fixture.enc"),
+                "fixture",
+            )
+            .unwrap();
+        let source_usage = source.join("state").join(USAGE_DATABASE_NAME);
+        let writer = rusqlite::Connection::open(&source_usage).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE usage_fixture (id INTEGER); INSERT INTO usage_fixture VALUES (42);",
+            )
+            .unwrap();
+        assert!(
+            source
+                .join("state")
+                .join(USAGE_DATABASE_COMPANIONS[0])
+                .is_file()
+        );
+        fs::create_dir(target.join("state")).unwrap();
+        fs::write(target.join("state/previous"), "prior").unwrap();
+
+        let backup = migrate(&source.join("config.json"), &target.join("config.json"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !target
+                .join("state")
+                .join(ServiceOwner::LOCK_FILENAME)
+                .exists()
+        );
+        assert!(ServiceOwner::acquire(&source.join("state")).is_err());
+        drop(source_owner);
+        assert_eq!(fs::read(backup.join("state/previous")).unwrap(), b"prior");
+        let migrated_vault =
+            VaultStore::from_sources(None, &target.join("state").join(MASTER_KEY_FILENAME))
+                .unwrap();
+        assert_eq!(
+            migrated_vault
+                .read_encrypted_text(&target.join("state/secrets/migration-fixture.enc"))
+                .unwrap()
+                .as_str(),
+            "fixture"
+        );
+        assert!(
+            USAGE_DATABASE_COMPANIONS
+                .iter()
+                .all(|name| !target.join("state").join(name).exists())
+        );
+        writer
+            .execute("INSERT INTO usage_fixture VALUES (43)", [])
+            .unwrap();
+        let copy =
+            rusqlite::Connection::open(target.join("state").join(USAGE_DATABASE_NAME)).unwrap();
+        let copied: i64 = copy
+            .query_row("SELECT SUM(id) FROM usage_fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(copied, 42);
     }
 
     #[test]

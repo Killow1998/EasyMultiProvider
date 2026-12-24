@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures.mjs';
-import { addAPIService, dialog, field, importSubscription } from './ui.mjs';
+import { addAPIService, dialog, importSubscription } from './ui.mjs';
 
 async function sendUsage(emp, upstream, model, session, path, omitUsage = false) {
   upstream.omitUsage = omitUsage;
@@ -179,7 +179,7 @@ test('U04 在编辑中关闭通知信箱保留草稿', async ({ page, emp, upstr
   await addAPIService(page, 'Draft notification API', upstream.url + '/v1');
   await page.getByRole('button', { name: 'Service migration', exact: true }).click();
   await dialog(page).getByRole('button', { name: 'Import', exact: true }).click();
-  const password = field(page, 'Migration password', '#shadow_import_password');
+  const password = dialog(page).getByLabel('Migration password', {exact:true});
   await password.fill('unfinished-notification-draft');
   await page.getByRole('button', { name: /^Notification inbox/ }).click();
   const inbox = page.getByRole('dialog', { name: 'Notifications', exact: true });

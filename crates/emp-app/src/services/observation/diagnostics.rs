@@ -11,12 +11,14 @@ const CAPACITY: usize = 512;
 
 pub(crate) struct Diagnostics {
     pub(crate) journal: Journal,
+    pub(crate) feedback: crate::services::feedback::Feedback,
     recent: Mutex<VecDeque<Value>>,
 }
 impl Diagnostics {
     pub(crate) fn new(state_root: &Path) -> Self {
         Self {
             journal: Journal::new(state_root.join("logs")),
+            feedback: crate::services::feedback::Feedback::new(state_root),
             recent: Mutex::new(VecDeque::new()),
         }
     }

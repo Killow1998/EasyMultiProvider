@@ -5,7 +5,7 @@ function renderDownloadProgress(meter, download, tr, track = meter) {
   const percent = Math.floor(received * 100 / total);
   const size = bytes => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MiB'
     : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KiB' : bytes + ' B';
-  const label = resumed ? tr('transfers.resuming_download', {size:size(resumed)}) : tr('transfers.downloading');
+  const label = track === meter && resumed ? tr('transfers.resuming_download', {size:size(resumed)}) : tr('transfers.downloading');
   const amount = size(received) + ' / ' + size(total) + ' · ' + percent + '%';
   if (!meter.firstElementChild) {
     meter.replaceChildren(document.createElement('strong'));
@@ -104,6 +104,8 @@ function renderUpdateHint(info) {
   if (button) {
     button.title = available ? tr("transfers.update_available_v", {latestVersion:info.latest_version}) : t('check_update');
     button.setAttribute('aria-label', button.title);
+    const hint = button.querySelector('.header-focus-hint');
+    if (hint) hint.textContent = button.title;
   }
 }
 let updateHintBusy = false;

@@ -41,7 +41,7 @@ pub use self::{
 
 #[cfg(unix)]
 #[allow(unused_imports, reason = "Only the e2e target imports accounts")]
-pub use accounts::import_account;
+pub use accounts::{import_account, subscription_token};
 
 /// Synthetic Codex login token; `/v1/*` callers present it as a bearer token.
 pub const NATIVE_TOKEN: &str = "fixture-native-token";

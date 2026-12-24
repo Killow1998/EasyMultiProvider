@@ -189,6 +189,9 @@ fn generic_modality_declarations_survive_different_catalog_formats() {
 fn generic_projection_drops_invalid_entries_and_normalizes_levels() {
     let models = project_generic_models(generic_fixture().as_object().expect("fixture object"))
         .expect("generic projection");
+    let catalog = json!({"data":[{"id":"alias","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"}]}]});
+    let alias = project_generic_models(catalog.as_object().unwrap()).unwrap();
+    assert_eq!(alias[0]["reasoning_levels"], json!(["low", "high"]));
     assert_eq!(models.len(), 2);
     assert_eq!(models[0]["upstream_id"], "demo-a");
     assert_eq!(models[0]["reasoning_levels"], json!(["low", "high"]));

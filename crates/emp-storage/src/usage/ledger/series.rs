@@ -175,11 +175,23 @@ impl UsageLedger {
         } else {
             Vec::new()
         };
-        Ok(
-            json!({"start":filter.start,"end":filter.end,"bucket":bucket,"totals":totals,
-            "groups":groups.into_values().collect::<Vec<_>>(),"components":components,
-            "periods":periods.into_values().collect::<Vec<_>>(),"series":series,
-            "pricing":self.prices.snapshot(now),"currency":"USD"}),
-        )
+        Ok(Value::Object(Map::from_iter([
+            ("start".to_owned(), filter.start.into()),
+            ("end".to_owned(), filter.end.into()),
+            ("bucket".to_owned(), bucket.into()),
+            ("totals".to_owned(), totals),
+            (
+                "groups".to_owned(),
+                Value::Array(groups.into_values().collect()),
+            ),
+            ("components".to_owned(), Value::Array(components)),
+            (
+                "periods".to_owned(),
+                Value::Array(periods.into_values().collect()),
+            ),
+            ("series".to_owned(), Value::Array(series)),
+            ("pricing".to_owned(), self.prices.snapshot(now)),
+            ("currency".to_owned(), "USD".into()),
+        ])))
     }
 }

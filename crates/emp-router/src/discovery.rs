@@ -210,6 +210,7 @@ fn advertised_reasoning(metadata: &Map<String, Value>) -> (Option<bool>, Vec<Str
     {
         let mut valid = true;
         for raw in raw_levels {
+            let raw = raw.get("effort").unwrap_or(raw);
             let value = if json_truthy(raw) {
                 python_scalar(raw).unwrap_or_default()
             } else {

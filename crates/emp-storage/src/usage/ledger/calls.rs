@@ -1,4 +1,3 @@
-//! Content-free call receipts and recovery of unrecorded memory usage.
 use super::*;
 
 mod report;
@@ -6,7 +5,7 @@ pub use report::CallFilter;
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS aggregate_bindings (caller TEXT NOT NULL, thread TEXT NOT NULL, model TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(caller,thread,model));
+        "CREATE TABLE IF NOT EXISTS aggregate_bindings (caller TEXT NOT NULL, thread TEXT NOT NULL, model TEXT NOT NULL, owner TEXT NOT NULL, source TEXT, PRIMARY KEY(caller,thread,model));
         CREATE TABLE IF NOT EXISTS aggregate_cursors (model TEXT PRIMARY KEY, next INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS call_records (
         request_id TEXT NOT NULL, operation TEXT NOT NULL, started_at REAL NOT NULL,
@@ -22,15 +21,21 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             ON call_records(operation, CAST(CASE WHEN json_valid(facts)
                 THEN json_extract(facts,'$.continuation_recovery_from') END AS TEXT));",
     )?;
+    if !rows(connection, "PRAGMA table_info(aggregate_bindings)", &[])?
+        .iter()
+        .any(|column| column["name"] == "source")
+    {
+        connection.execute_batch("ALTER TABLE aggregate_bindings ADD COLUMN source TEXT")?;
+    }
     Ok(())
 }
 
-pub(super) fn restore_memory_usage(
+pub(super) fn restore_auxiliary_usage(
     ledger: &UsageLedger,
     connection: &mut Connection,
 ) -> Result<()> {
     let missing = rows(connection, "SELECT facts,finished_at FROM call_records c
-        WHERE operation IN ('memory_extraction','memory_consolidation')
+        WHERE operation IN ('memory_extraction','memory_consolidation','history_summary')
         AND CASE WHEN json_valid(facts) THEN
             json_type(facts,'$.usage_event_id')='text'
             AND NOT EXISTS(SELECT 1 FROM usage_events u WHERE u.id=json_extract(c.facts,'$.usage_event_id'))
@@ -39,6 +44,9 @@ pub(super) fn restore_memory_usage(
     for record in missing {
         let mut event: Value = serde_json::from_str(record["facts"].as_str().ok_or(UsageError)?)
             .map_err(|_| UsageError)?;
+        if !records_usage(&event) {
+            continue;
+        }
         if event["usage_turn"].is_null() {
             event["usage_turn"] = event["turn_id"].clone();
         }
@@ -46,9 +54,13 @@ pub(super) fn restore_memory_usage(
             event["route_model"] = event["model_id"].clone();
         }
         let observed = record["finished_at"].as_f64().ok_or(UsageError)?;
+        let quote = match event["team_estimated_usd_nanos"].as_u64() {
+            Some(cost) => json!({"cost_nanos":cost, "rates":{}}),
+            None => ledger.usage_quote(&event)?,
+        };
         let usage = UsageEntry {
             id: event["usage_event_id"].as_str().ok_or(UsageError)?.into(),
-            quote: ledger.usage_quote(&event)?,
+            quote,
         };
         insert_usage(&transaction, &event, observed, &usage)?;
     }
@@ -105,6 +117,7 @@ fn allowlisted_facts(event: &Value) -> Value {
         "error_origin",
         "error_code",
         "failure_reason",
+        "answer_not_sent",
         "status",
         "success",
         "duration_ms",
@@ -156,8 +169,8 @@ fn allowlisted_facts(event: &Value) -> Value {
 
 impl UsageLedger {
     pub fn image_credit_cost(&self, provider: &str, since: i64) -> Result<(i64, i64)> {
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        Ok(self.connect()?.query_row(
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+        Ok(self.database(&mut writer)?.reader()?.query_row(
             "SELECT COALESCE(SUM(json_extract(facts,'$.image_credit_cost_nanos')),0),
                     COUNT(CASE WHEN json_type(facts,'$.image_credit_cost_nanos')='null' THEN 1 END)
              FROM call_records WHERE provider_id=? AND started_at>=? AND operation IN ('image_generation','image_edit')",
@@ -177,8 +190,8 @@ impl UsageLedger {
         if device_ids.is_some_and(<[_]>::is_empty) {
             return Ok(json!({"start":start,"end":end,"rows":[]}));
         }
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        let connection = self.connect()?;
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+        let connection = self.database(&mut writer)?.reader()?;
         let probes = emp_domain::MODEL_TEST_OPERATIONS.map(|_| "?").join(",");
         let mut args = [SqlValue::Real(start), SqlValue::Real(end)]
             .into_iter()
@@ -253,9 +266,10 @@ impl UsageLedger {
         caller: Option<&str>,
         turn: Option<&str>,
     ) -> Result<Option<Value>> {
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+        let connection = self.database(&mut writer)?.reader()?;
         rows(
-            &self.connect()?,
+            &connection,
             "SELECT facts FROM call_records WHERE session_id=? AND operation='responses'
              AND state='completed' AND COALESCE(json_extract(facts,'$.session_kind'),'')
              NOT IN ('review','memory','memory_extraction','memory_consolidation')
@@ -278,12 +292,12 @@ impl UsageLedger {
     pub fn record_call(&self, event: &Value, started: f64, finished: f64) -> Result<()> {
         let id = request_id(event, started, finished)?;
         let usage = self.prepare_usage(event).ok();
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        let mut connection = self.connect()?;
-        let transaction = connection.transaction()?;
-        Self::insert_call(&transaction, event, id, started, finished, usage.as_ref())?;
-        transaction.commit()?;
-        Ok(())
+        self.write(|connection| {
+            let transaction = connection.transaction()?;
+            Self::insert_call(&transaction, event, id, started, finished, usage.as_ref())?;
+            transaction.commit()?;
+            Ok(())
+        })
     }
 
     pub(super) fn insert_call(
@@ -362,11 +376,12 @@ impl UsageLedger {
         .into_iter()
         .filter_map(|key| delivery.get(key).map(|value| (key.into(), value.clone())))
         .collect();
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        self.connect()?.execute(
-            "UPDATE call_records SET delivery=? WHERE request_id=? AND operation=?",
-            params![Value::Object(delivery).to_string(), id, operation],
-        )?;
-        Ok(())
+        self.write(|connection| {
+            connection.execute(
+                "UPDATE call_records SET delivery=? WHERE request_id=? AND operation=?",
+                params![Value::Object(delivery).to_string(), id, operation],
+            )?;
+            Ok(())
+        })
     }
 }

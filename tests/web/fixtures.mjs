@@ -1,6 +1,7 @@
 import { decompress } from 'fzstd';
 import { test as base, expect } from '@playwright/test';
-import { spawn } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -179,7 +180,7 @@ function redact(text) {
   return text.replace(/((?:bootstrap|recovery|session|token)[="':\s]+)[^&\s",}]+/gi, '$1[redacted]');
 }
 
-async function startEmp(binary, root, options, restart) {
+async function startEmp(binary, sandbox, root, options, restart) {
   const environment = isolatedEnvironment(root);
   if (options.release) {
     environment.EMP_UPDATE_TEST_REPOSITORY_URL = options.release.repositoryURL;
@@ -205,8 +206,8 @@ async function startEmp(binary, root, options, restart) {
     await options.prepareModules?.(join(root, "state/modules"));
   }
   const port = await freePort();
-  const child = spawn(binary, ['serve', '--config', configPath, '--host', '127.0.0.1', '--port', String(port)], {
-    cwd: root, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+  const child = sandbox.spawn(binary, ['serve', '--config', configPath, '--host', '127.0.0.1', '--port', String(port)], {
+    cwd: root, env: environment, stdio: ['ignore', 'pipe', 'pipe'],
   });
   const exited = deferred();
   child.once('exit', (code, signal) => exited.resolve({ code, signal }));
@@ -299,6 +300,28 @@ async function startEmp(binary, root, options, restart) {
 
 export const test = base.extend({
   empOptions: [{}, { option: true }],
+  sandbox: [async ({}, use) => {
+    const root = await mkdtemp(join(tmpdir(), 'emp-web-'));
+    const cleanup = fork(new URL('./fixture-cleanup.mjs', import.meta.url), [root], { detached: true });
+    const finished = once(cleanup, 'exit');
+    try {
+      await use({
+        directory: prefix => mkdtemp(join(root, prefix)),
+        spawn(binary, args, options) {
+          const child = spawn(binary, args, { ...options, detached: true });
+          if (child.pid) {
+            cleanup.send({ started: child.pid });
+            child.once('exit', () => cleanup.send({ exited: child.pid }));
+          }
+          return child;
+        },
+      });
+    } finally {
+      cleanup.disconnect();
+      const [code] = await finished;
+      if (code !== 0) throw new Error('EMP browser fixture cleanup failed');
+    }
+  }, { scope: 'worker' }],
   binary: [async ({}, use) => {
     if (!process.env.EMP_BIN) throw new Error('EMP_BIN is required. First run cargo build -p emp-app, then set EMP_BIN to the absolute path of target/debug/EMP');
     const path = resolve(process.env.EMP_BIN);
@@ -326,16 +349,16 @@ export const test = base.extend({
     });
     await use();
   }, { auto: true }],
-  empFactory: async ({ binary, browser }, use, testInfo) => {
+  empFactory: async ({ binary, browser, sandbox }, use, testInfo) => {
     const instances = [], roots = [];
     await testInfo.attach('runtime', { body: JSON.stringify({ binary: binary.path,
       sha256: binary.sha256, browser: browser.version(), node: process.version }), contentType: 'application/json' });
     try {
       await use(async (options = {}) => {
-        const root = await mkdtemp(join(tmpdir(), 'emp-web-'));
+        const root = await sandbox.directory('core-');
         roots.push(root);
         const start = async restart => {
-          const app = await startEmp(binary.path, root, options, restart);
+          const app = await startEmp(binary.path, sandbox, root, options, restart);
           instances.push(app);
           app.restart = async () => {
             await app.stop();

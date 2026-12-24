@@ -108,6 +108,29 @@ test('U01 缺少订阅凭据时优先显示登录与恢复提示', async ({ page
   }
 });
 
+test('U01 待返回的别名保存不覆盖随后输入的草稿', async ({ page, empFactory, responseGates }) => {
+  const emp = await empFactory({config:{accounts:[{id:'other', name:'Original alias', prefix:'other'}]}});
+  await emp.login(page);
+  await serviceCard(page, 'Original alias').getByRole('button', {name:'Original alias · View account details', exact:true}).click();
+  const alias = dialog(page).locator('#account_alias');
+  const save = dialog(page).locator('#account_alias_save');
+  const first = await responseGates('/api/config', 'POST');
+  await alias.fill('Saved alias');
+  await save.click();
+  try {
+    expect((await first.arrived).response.status()).toBe(200);
+    await alias.fill('New draft');
+  } finally {
+    first.release();
+  }
+  await expect(save).toBeEnabled();
+  await expect(alias).toHaveValue('New draft');
+  expect((await emp.storedConfig()).accounts[0].name).toBe('Saved alias');
+  await save.click();
+  await expect(serviceCard(page, 'New draft')).toBeVisible();
+  expect((await emp.storedConfig()).accounts[0].name).toBe('New draft');
+});
+
 test.describe('U01 订阅导入与偏好', () => {
   test.use({ empOptions: {
     nativeAuth: { tokens: { account_id: 'native-owner', access_token: 'synthetic-native-token' } },
@@ -158,6 +181,7 @@ test.describe('U01 订阅导入与偏好', () => {
       saving.release();
     }
     await expect(dialog(page)).toBeHidden();
+    await expect(native.getByRole('button', { name: 'Manage models', exact: true })).toBeFocused();
     const config = await emp.config();
     expect(config.native_hidden_models).toContain('gpt-fixture');
     expect(config.native_model_context_windows).toEqual({ 'gpt-retained': 180000, 'gpt-fixture': 100000 });

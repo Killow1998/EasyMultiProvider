@@ -60,6 +60,11 @@ pub(crate) fn execute(
         if reply.status < 400 {
             Ok(reply)
         } else {
+            receipt.feedback(
+                crate::services::feedback::Cause::status(Some(reply.status)),
+                Some(reply.status),
+                false,
+            );
             Err(reply)
         }
     })

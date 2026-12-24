@@ -135,10 +135,10 @@ def run_case(stack, binary, root, watcher, language, *, recovery=False, reset=Fa
         assert os.getsid(pid) == pid, 'Desktop service has its own session after the launch terminal closes'
         pidfd = os.pidfd_open(pid)
         stack.callback(os.close, pidfd)
-        def stop_detached():
+        def stop_detached(fd):
             with contextlib.suppress(ProcessLookupError):
-                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-        stack.callback(stop_detached)
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+        stack.callback(stop_detached, pidfd)
         assert process.wait(timeout=5) == 0, 'The desktop launcher returns without keeping a terminal alive'
         base = opened.read_text().splitlines()[0].split('/?')[0]
     else:
@@ -250,7 +250,28 @@ def run_case(stack, binary, root, watcher, language, *, recovery=False, reset=Fa
             stack.callback(response.close)
             slots.append(response.status)
         assert slots == [200,200,200,503], f'Five pages must leave three of four server slots free: {slots}'
-    if language == 'zh-CN':
+    login_item = root / 'autostart/easy-multi-provider-resume.desktop'
+    if detached:
+        assert login_item.is_file()
+        previous_openings = opened.read_text()
+        count = len(watcher.items)
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        stopped = select.poll()
+        stopped.register(pidfd, select.POLLIN)
+        assert stopped.poll(25000) and login_item.is_file()
+        subprocess.run(['gio', 'launch', str(login_item)], cwd=root, env=env,
+                       stdout=log, stderr=log, check=True)
+        item = wait_for(lambda: watcher.items[-1] if len(watcher.items) > count else None)
+        pid = watcher.call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                           'GetConnectionUnixProcessID', '(s)', (item,))[0]
+        assert os.path.samefile(f'/proc/{pid}/exe', root / 'data/easy-multi-provider/EMP')
+        pidfd = os.pidfd_open(pid)
+        stack.callback(os.close, pidfd)
+        stack.callback(stop_detached, pidfd)
+        wait_for(lambda: watcher.menu(item)[1][1]['label'] == restore)
+        assert request(base + '/healthz')[0] == 200 and opened.read_text() == previous_openings
+        watcher.click(item, labels[2])
+    elif language == 'zh-CN':
         watcher.click(item, labels[2])
     else:
         assert request(base + '/api/quit', {}, headers)[0] == 200
@@ -259,6 +280,7 @@ def run_case(stack, binary, root, watcher, language, *, recovery=False, reset=Fa
         poll = select.poll()
         poll.register(pidfd, select.POLLIN)
         assert poll.poll(25000), 'Quit must finish the detached service as well as the launcher'
+    assert not login_item.exists(), 'Explicit Quit cancels the next desktop login'
     assert 'fixture-native' in native.read_text() and base not in native.read_text()
     if browser:
         wait_for(lambda: request(browser.base + '/window/handles', method='GET')[1]['value'] == [parent])
@@ -298,7 +320,7 @@ def main():
         desktop = Path(directory) / 'desktop user $100%'
         desktop.mkdir()
         run_case(stack, args.emp.resolve(), desktop, watcher, 'en', detached=True)
-        checks.append('Installed Linux desktop: no terminal, service survives private launch-terminal closure, preserved configuration, native menu actions, and complete service exit')
+        checks.append('Installed Linux desktop: no terminal, service survives private launch-terminal closure, preserved configuration, silent login recovery after force stop, and cancellation on explicit quit')
         for reset in [False, True]:
             root = Path(directory) / ('recovery-reset' if reset else 'recovery-quit')
             root.mkdir()

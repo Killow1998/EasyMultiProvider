@@ -12,6 +12,7 @@ pub(crate) mod cpa_quota;
 pub(crate) mod events;
 pub(crate) mod external;
 pub(crate) mod failure_feedback;
+pub(crate) mod feedback;
 pub(crate) mod guide_assets;
 pub(crate) mod history;
 pub(crate) mod integration;

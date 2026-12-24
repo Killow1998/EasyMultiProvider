@@ -83,9 +83,9 @@ pub(super) fn source() -> String {
 impl UsageLedger {
     pub fn session_ids(&self, filter: &UsageSeriesFilter) -> Result<Vec<String>> {
         let (selection, args) = series::selection(filter, false)?;
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
+        let connection = self.reader()?;
         let values = rows(
-            &self.connect()?,
+            &connection,
             &format!(
                 "SELECT DISTINCT u.session_id FROM {} u WHERE {selection} AND u.session_id!=''",
                 source()

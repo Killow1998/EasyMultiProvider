@@ -13,6 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const MASTER_KEY_FILENAME: &str = "master.key";
+
 fn encrypted(path: &Path) -> io::Result<bool> {
     let file = match open_regular(path) {
         Ok(Some((file, _))) => file,
@@ -59,7 +61,7 @@ pub(crate) fn open_vault(
         let path = state_root.join(name);
         (encrypted(&path), path)
     });
-    let key = state_root.join("master.key");
+    let key = state_root.join(MASTER_KEY_FILENAME);
     let inline_key = external
         && std::env::var_os(emp_state::filesystem::MASTER_KEY_ENV)
             .is_some_and(|v| !v.to_string_lossy().trim().is_empty());

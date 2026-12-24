@@ -18,6 +18,7 @@ pub(crate) use usage::{Prefix, UsageWindows};
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct WindowBudget {
+    pub answer_pending: bool,
     pub prior_estimate: Option<u64>,
     pub websocket_collaboration: Option<bool>,
 }
@@ -136,6 +137,9 @@ pub(crate) fn prepare_destination_context(
     let Some(safe_budget) = assessment.safe_input_limit else {
         return Err(DestinationPrepareError::Context(assessment.into()));
     };
+    let answer_pending = budget.answer_pending
+        && !has_trailing_compaction_trigger(&body)
+        && super::request_facts::memory_kind(&body, incoming).is_none();
     let mut summary_failure = None;
     let mut summary_activity = None;
     let thread_id = body
@@ -211,13 +215,16 @@ pub(crate) fn prepare_destination_context(
                 Ok((result, _)) => {
                     usage.http_status(result.status);
                     usage.upstream_observation(&result.observation);
-                    usage.observe(&result.body);
-                    summary_output(&result.body).map_err(|reason| {
+                    let summary = summary_output(&result.body).map_err(|reason| {
+                        usage.summary_blocked_answer(answer_pending);
                         summary_failure = Some(DestinationPrepareError::History(reason));
-                    })
+                    });
+                    usage.observe(&result.body);
+                    summary
                 }
                 Err(error) => {
                     use crate::services::compaction::SummaryExecutionError;
+                    usage.summary_blocked_answer(answer_pending);
                     summary_failure = Some(match error {
                         SummaryExecutionError::Router(error) => {
                             usage.router_error(&error);

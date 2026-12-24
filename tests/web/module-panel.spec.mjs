@@ -47,7 +47,7 @@ test.describe('background configuration', () => {
 });
 
 async function openPanel(page) {
-  await page.getByRole('button', {name:/^(Modules|模组)$/}).click();
+  await page.getByRole('button', {name:'Modules', exact:true}).click();
   await dialog(page).getByRole('button', {name:'Configure Decision API', exact:true}).click();
 }
 
@@ -98,7 +98,7 @@ for (const leave of ['back', 'other tab']) {
     } else {
       const controller = await context.newPage();
       await controller.goto(emp.baseURL);
-      await controller.getByRole('button', {name:/^(Modules|模组)$/}).click();
+      await controller.getByRole('button', {name:'Modules', exact:true}).click();
       const actions = dialog(controller).getByRole('button', {name:'Configure Decision API', exact:true}).locator('..');
       await actions.getByRole('button', {name:'Disable', exact:true}).click();
       await expect(actions.getByRole('button', {name:'Enable', exact:true})).toBeEnabled();

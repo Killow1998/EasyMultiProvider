@@ -197,10 +197,12 @@ impl CatalogWrite {
                 }
             }
             Self::Quota { id, force } => provider_quota::refresh(state, &id, force),
-            Self::Balance { id, force } => match provider_balance::refresh(state, &id, force) {
-                Some(value) => JsonReply::ok_json(&value),
-                None => EntryError::NotFound.reply(),
-            },
+            Self::Balance { id, force } => {
+                match provider_balance::refresh(state, &id, force, request_id) {
+                    Some(value) => JsonReply::ok_json(&value),
+                    None => EntryError::NotFound.reply(),
+                }
+            }
         }
     }
 }

@@ -191,6 +191,7 @@ fn native_and_imported_quota_refresh_cross_the_management_boundary() {
             r#"#!/usr/bin/env python3
 import json, pathlib, os, sys
 home = pathlib.Path(os.environ["CODEX_HOME"])
+fail_after_reset = pathlib.Path(__file__).with_name("fail-after-reset")
 started = ""
 for line in sys.stdin:
     request = json.loads(line)
@@ -208,7 +209,10 @@ for line in sys.stdin:
             assert request["params"] in ({"refreshToken": False}, {"refreshToken": True})
         print(json.dumps({"id": request["id"], "result": {"account": {"email": "user@example.com", "planType": "pro"}}}), flush=True)
     elif method == "account/rateLimits/read":
-        if started == "imported-original":
+        if started == "native-secret" and fail_after_reset.exists():
+            fail_after_reset.unlink()
+            print(json.dumps({"id": request["id"], "error": {"message": "failed to fetch codex rate limits: GET https://example.invalid failed: 500 Internal Server Error; body=private-quota-error"}}), flush=True)
+        elif started == "imported-original":
             print(json.dumps({"id": request["id"], "error": {"message": "failed to fetch codex rate limits: GET https://example.invalid failed: 401 Unauthorized; content-type=text/plain; body=private-token"}}), flush=True)
         else:
             used = 11 if started == "imported-rotated" else 7
@@ -229,7 +233,14 @@ for line in sys.stdin:
             }
             print(json.dumps({"id": request["id"], "result": result}), flush=True)
     elif method == "account/rateLimitResetCredit/consume":
-        expected = {"idempotencyKey": "12345678-1234-4123-8123-123456789abc"}
+        if request["params"]["idempotencyKey"] == "22345678-1234-4123-8123-123456789abc":
+            assert started == "native-secret"
+            with pathlib.Path(__file__).with_name("partial-reset-count").open("a") as resets:
+                resets.write("one reset\n")
+            fail_after_reset.touch()
+            expected = {"idempotencyKey": "22345678-1234-4123-8123-123456789abc"}
+        else:
+            expected = {"idempotencyKey": "12345678-1234-4123-8123-123456789abc"}
         if started == "native-secret":
             expected["creditId"] = "opaque-reset-id"
         assert request["params"] == expected
@@ -363,6 +374,12 @@ for line in sys.stdin:
     assert_eq!(reset["outcome"], "reset");
     assert_eq!(reset["account"]["quota"]["plan_type"], "pro");
     assert_eq!(reset["refresh_error"], Value::Null);
+    let reset_sample = reset["account"]["quota_sample"].as_u64().unwrap();
+    let refreshed_sample = refreshed["account"]["quota_sample"].as_u64().unwrap();
+    assert!(reset_sample > refreshed_sample);
+    let accounts = request(&server, "/api/accounts", &[&session]);
+    let accounts: Value = serde_json::from_str(accounts.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(accounts["native_account"]["quota_sample"], reset_sample);
     assert_eq!(
         reset["account"]["quota"]["credits"]["reset_credits"]["credits"][0]["title"],
         "Full reset"
@@ -574,6 +591,72 @@ for line in sys.stdin:
         },
         "the sampler must refresh native and the unique imported account while skipping the duplicate"
     );
+    let opt_in = post(
+        &server,
+        "/api/feedback",
+        br#"{"action":"set_enabled","enabled":true}"#,
+        &[&session],
+    );
+    assert!(opt_in.starts_with("HTTP/1.1 200 OK"), "{opt_in}");
+    let partial = post(
+        &server, "/api/accounts/%40native/quota-reset",
+        br#"{"idempotency_key":"22345678-1234-4123-8123-123456789abc","credit_id":"opaque-reset-id"}"#,
+        &[&session],
+    );
+    assert!(partial.starts_with("HTTP/1.1 200 OK"), "{partial}");
+    let (headers, body) = partial.split_once("\r\n\r\n").unwrap();
+    let reference = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("X-EMP-Feedback-Ref")
+                .then_some(value.trim())
+        })
+        .expect("partial success retained an issue reference");
+    let reset_result: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(reset_result["outcome"], "reset");
+    assert!(reset_result["refresh_error"].is_object());
+    let read_problem = || {
+        let reply = post(
+            &server,
+            "/api/feedback",
+            br#"{"action":"recent"}"#,
+            &[&session],
+        );
+        let body = reply.split_once("\r\n\r\n").unwrap().1;
+        for private in [
+            "workspace",
+            "native-secret",
+            "private-quota-error",
+            "opaque-reset-id",
+        ] {
+            assert!(!body.contains(private), "Feedback contained {private}");
+        }
+        let value: Value = serde_json::from_str(body).unwrap();
+        value["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|issue| issue["id"] == reference)
+            .cloned()
+            .expect("partial feedback problem")
+    };
+    let partial = read_problem();
+    assert_eq!(partial["summary"]["outcome"], "partial");
+    assert_eq!(partial["summary"]["stage"], "refresh_after_reset");
+    assert_eq!(partial["summary"]["stages"][0]["name"], "consume_reset");
+    assert_eq!(partial["summary"]["stages"][0]["failed"], false);
+    assert_eq!(partial["summary"]["stages"][1]["failed"], true);
+    let refreshed = post(&server, "/api/accounts/%40native/quota", b"{}", &[&session]);
+    assert!(refreshed.starts_with("HTTP/1.1 200 OK"), "{refreshed}");
+    let recovered = read_problem();
+    assert_eq!(recovered["summary"]["outcome"], "succeeded_later");
+    assert_eq!(recovered["unread"], false);
+    assert_eq!(
+        std::fs::read_to_string(executable.with_file_name("partial-reset-count")).unwrap(),
+        "one reset\n"
+    );
+    assert!(!executable.with_file_name("fail-after-reset").exists());
     server.shutdown().expect("shutdown");
 }
 

@@ -4,6 +4,7 @@ use emp_updater::release::{MODULE_COMPAT, api3_asset};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Deref;
@@ -662,6 +663,24 @@ fn processes(deadline: Deadline) -> io::Result<Vec<(i32, String)>> {
         .collect()
 }
 
+pub(super) fn executable_digest(path: &Path) -> io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let bytes = file.read(&mut buffer)?;
+        if bytes == 0 {
+            break;
+        }
+        digest.update(&buffer[..bytes]);
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finish().as_ref() {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    Ok(hex)
+}
+
 impl ModuleEmp {
     pub fn spawn(workspace: &Workspace, command: Command) -> Self {
         Self::spawn_with(workspace, command, || ()).0
@@ -676,11 +695,11 @@ impl ModuleEmp {
         let cleanup_budget = io_timeout();
         let (emp, observation) = Emp::spawn_with(command, on_spawn);
         let deadline = Deadline::after(io_timeout());
-        let digest = Sha256::digest(std::fs::read(&binary).expect("EMP binary"));
+        let digest = executable_digest(&binary).expect("hash EMP binary");
         let digest = deadline
             .accept(digest, "hash EMP binary")
             .expect("hash EMP binary");
-        eprintln!("Core PID={} sha256={digest:x}", emp.pid());
+        eprintln!("Core PID={} sha256={digest}", emp.pid());
         let module_emp = Self {
             emp: Some(emp),
             binary,

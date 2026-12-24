@@ -487,6 +487,7 @@ impl NativeSession {
                                 id: id.to_owned(),
                                 scope: request_scope.clone(),
                                 prewarm,
+                                continued: previous.is_some(),
                             });
                     }
                     break;

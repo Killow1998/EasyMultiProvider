@@ -226,7 +226,7 @@ fn guardian_uses_the_parent_aggregate_binding_without_binding_the_review_thread(
     let ledger = &server.state.backend.usage.ledger;
     assert!(
         ledger
-            .bound_aggregate_owner("local", "aggregate-review", "auto/group")
+            .aggregate_binding("local", "aggregate-review", "auto/group")
             .unwrap()
             .is_none()
     );
@@ -305,7 +305,7 @@ fn guardian_explicit_aggregate(bound: bool) {
         assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
         assert!(
             ledger
-                .bound_aggregate_owner("local", "aggregate-parent", "auto/group")
+                .aggregate_binding("local", "aggregate-parent", "auto/group")
                 .unwrap()
                 .is_none()
         );
@@ -316,14 +316,15 @@ fn guardian_explicit_aggregate(bound: bool) {
     assert_eq!(upstream.unwrap().observed().2["model"], "codex-auto-review");
     assert_eq!(
         ledger
-            .bound_aggregate_owner("local", "aggregate-parent", "auto/group")
+            .aggregate_binding("local", "aggregate-parent", "auto/group")
             .unwrap()
+            .map(|binding| binding.owner)
             .as_deref(),
         Some("provider:demo:upstream-model")
     );
     assert!(
         ledger
-            .bound_aggregate_owner("local", "aggregate-review", "auto/group")
+            .aggregate_binding("local", "aggregate-review", "auto/group")
             .unwrap()
             .is_none()
     );
@@ -340,7 +341,7 @@ fn guardian_explicit_aggregate_keeps_the_parent_alias_on_a_shared_upstream() {
         200,
         "application/json",
         None,
-        2,
+        5,
         vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
     );
     let directory = emp_test_support::fixture_dir().unwrap();
@@ -368,32 +369,41 @@ fn guardian_explicit_aggregate_keeps_the_parent_alias_on_a_shared_upstream() {
     };
     let parent = send(json!({"model":"auto/group","input":"parent",
         "metadata":{"session_id":"alias-parent"},"stream":false,
-        "client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"alias-parent\"}"}
+        "client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"alias-parent\",\"turn_id\":\"first\"}"}
     }));
     assert!(parent.starts_with("HTTP/1.1 200 OK"), "{parent}");
     configuration.lock().unwrap()["model_groups"][0]["sources"] =
         json!(["demo/alias", "demo/model"]);
-    let review = send(json!({
-        "model":"auto/group", "input":"approve", "stream":false,
-        "metadata":{"session_id":"alias-review"},
-        "client_metadata":{
-            "x-openai-subagent":"guardian","x-codex-parent-thread-id":"alias-parent",
-            "x-codex-turn-metadata":"{\"thread_id\":\"alias-review\"}"
-        }
-    }));
-    assert!(review.starts_with("HTTP/1.1 200 OK"), "{review}");
-    let calls = recorded_calls(&server, &session_header(&server));
-    let sources = calls["records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|call| call["aggregate_source"].clone())
-        .collect::<Vec<_>>();
+    let review = |model: &str, parent_turn: Option<&str>| {
+        let reply = send(json!({
+            "model":model, "input":"approve", "stream":false,
+            "metadata":{"session_id":"alias-review"},
+            "client_metadata":{
+                "x-openai-subagent":"guardian","x-codex-parent-thread-id":"alias-parent",
+                "x-codex-turn-metadata":json!({"thread_id":"alias-review","parent_turn_id":parent_turn}).to_string()
+            }
+        }));
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        recorded_calls(&server, &session_header(&server))["records"][0]["aggregate_source"].clone()
+    };
+    assert_eq!(review("auto/group", None), "demo/model");
+    let headers = BTreeMap::from([("thread-id".into(), "alias-parent".into())]);
+    let next = prepare_request(
+        &server.state,
+        json!({"model":"auto/group","input":"next","stream":true}),
+        RequestOperation::Responses,
+        crate::modules::AccessContext::new(&headers, None),
+    )
+    .unwrap();
     assert_eq!(
-        sources,
-        [json!("demo/model"), json!("demo/model")],
-        "{calls}"
+        next.route.model.value()["_emp_aggregate_source"],
+        "demo/alias"
     );
+    configuration.lock().unwrap()["model_groups"][0]["sources"] =
+        json!(["demo/model", "demo/alias"]);
+    assert_eq!(review("auto/group", None), "demo/alias");
+    assert_eq!(review("codex-auto-review", None), "demo/alias");
+    assert_eq!(review("auto/group", Some("first")), "demo/model");
     server.shutdown().unwrap();
 }
 

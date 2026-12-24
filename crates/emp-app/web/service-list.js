@@ -1,5 +1,5 @@
 function createServiceList({getState, $, esc, tr, presets, icon, activity, accountSummary, quotaMeters,
-  refreshingAccounts, refreshErrors, quotaAnimationAccounts, updateActivityDots, openModal, api, draftFor,
+  refreshingAccounts, refreshErrors, quotaAnimationAccounts, feedbackShortcut = () => '', updateActivityDots, openModal, api, draftFor,
   usageSummary, notice, balances, poolQuotas, settingsConflict = () => false, serviceIcon = (kind,id,label,brand,cpa) => activity(kind,id,label)+icon(brand,cpa), updateServiceErrors = () => {}, onMount = () => {}}) {
   const refreshing = new Set(), errors = new Map();
   let detailsController = null, detailsDraft;
@@ -49,7 +49,7 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       + action('account-edit', account.id, tr("models.manage_models"), 'settings', duplicate);
     return `<article class="entity-card service-card service-account${duplicate ? ' account-duplicate' : ''}" data-service="account:${esc(account.id)}">
       <div class="service-main">${serviceIcon('account', account.native ? '@native' : account.id, label, 'codex', false, issue)}<div class="service-identity">${accountSummary(account, account.quota?.account_label || label)}${detail ? `<small class="service-note">${detail}</small>` : ''}</div></div>
-      <div class="service-actions">${actions}</div>
+      <div class="service-actions">${actions}${refreshError ? feedbackShortcut(account.id) : ''}</div>
       <div class="service-quota">${quotaMeters(account, busy, quotaAnimationAccounts.has(account.id))}</div>
     </article>`;
   }
@@ -62,7 +62,8 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     const brand = providerBrand(provider);
     const defaults = [provider.id, brand, presets[brand]?.name, ...(local ? ['Claude Code','Claude Subscription'] : cpa ? ['CPA','Claude CPA','Claude Code CPA'] : [])];
     const alias = openaiCpa || brand === 'custom' || !defaults.some(name => name && name.toLowerCase() === label.toLowerCase()) ? label : '';
-    const summary = `<button type="button" class="account-summary service-summary" data-ui-action="provider-details" data-id="${esc(provider.id)}" aria-haspopup="dialog" aria-label="${esc(label + ' · ' + type + ' · Model: ' + models.length)}" title="${esc(label)}">${alias ? `<span class="account-segment account-name"><span>${esc(alias)}</span></span>` : ''}<span class="account-segment ${alias ? 'service-type' : 'account-name'}">${type}</span><span class="account-segment service-model-count">Model: ${models.length}</span>${balances.segment(provider.id)}</button>`;
+    const balanceDescription = balances.description(provider.id);
+    const summary = `<button type="button" class="account-summary service-summary" ${balanceDescription ? `aria-description="${esc(balanceDescription)}"` : ''} data-ui-action="provider-details" data-id="${esc(provider.id)}" aria-haspopup="dialog" aria-label="${esc(label + ' · ' + type + ' · Model: ' + models.length)}" title="${esc(label)}">${alias ? `<span class="account-segment account-name"><span>${esc(alias)}</span></span>` : ''}<span class="account-segment ${alias ? 'service-type' : 'account-name'}">${type}</span><span class="account-segment service-model-count">Model: ${models.length}</span>${balances.segment(provider.id)}</button>`;
     const modelActions = action('provider-model-settings', provider.id, tr("models.manage_models"), 'settings');
     const canRefreshPool = poolQuotas.canRefresh(provider.id);
     const canViewPoolHistory = canRefreshPool && poolQuotas.canViewHistory(provider.id);
@@ -73,7 +74,7 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
           ? action('provider-quota-refresh',provider.id,tr('refresh'),'refresh',poolQuotas.busy.has(provider.id)) : '')
         + (canViewPoolHistory
           ? action('provider-quota-history',provider.id,tr('services.trend'),'chart') : '')
-        + (balances.canRefresh(provider.id)?action('provider-balance-refresh',provider.id,tr('services.refresh_balance'),'refresh',balances.busy.has(provider.id)):'') + modelActions;
+        + (balances.canRefresh(provider.id)?action('provider-balance-refresh',provider.id,tr('services.refresh_balance'),'refresh',balances.isBusy(provider.id)):'') + modelActions;
     return `<article class="entity-card service-card" data-service="provider:${esc(provider.id)}">
       <div class="service-main">${serviceIcon('provider', provider.id, label, brand, cpa, errors.has(provider.id) ? {title:tr("services.quota_refresh_failed"),message:errors.get(provider.id)} : null)}<div class="service-identity">${summary}</div></div>
       <div class="service-actions">${actions}</div>
@@ -95,6 +96,9 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
   function open(id, kind, active, body, label, submit, navigation = {}) {
     openModal('', body, label, submit, {id, kind, active}, navigation);
   }
+  function findAction({uiAction, id}) {
+    return [...$('services').querySelectorAll('[data-ui-action]')].find(button => button.dataset.uiAction === uiAction && button.dataset.id === id);
+  }
   function render() {
     const state = getState(), box = $('services');
     const focused = box.contains(document.activeElement) ? document.activeElement?.dataset : null;
@@ -108,9 +112,8 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     box.innerHTML = rows.join('') || `<p class="muted">${tr("services.add_a_service_to_start_using_models")}</p>`;
     quotaAnimationAccounts.clear();
     updateActivityDots(); updateServiceErrors();
-    if (focused?.uiAction) {
-      [...box.querySelectorAll('[data-ui-action]')].find(button => button.dataset.uiAction === focused.uiAction && button.dataset.id === focused.id)?.focus({preventScroll:true});
-    }
+    if (focused?.uiAction) findAction(focused)?.focus({preventScroll:true});
+    balances.updateDetails($('modal_body').querySelector('[data-provider-balance]'));
   }
   function visibleAccounts() {
     const state=getState(),accounts=[...(state.native_account?[state.native_account]:[]),...(state.accounts||[])];
@@ -121,8 +124,9 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     const config = draftFor(() => details(id, navigation));
     const provider = config.snapshot.providers.find(item => item.id === id);
     if (!provider) return false;
-    open(id, 'provider', 'details', `<div class="service-detail-actions"></div>${balances.details(id)}<div id="service_usage">${tr("services.loading_usage")}</div>`, '', null, navigation);
+    open(id, 'provider', 'details', `<div class="service-detail-actions"></div><div data-provider-balance="${esc(id)}"></div><div id="service_usage">${tr("services.loading_usage")}</div>`, '', null, navigation);
     detailsDraft = config;
+    balances.updateDetails($('modal_body').querySelector('[data-provider-balance]'));
     const box = $('service_usage');
     const controller = new AbortController(); detailsController = controller;
     usageSummary.loading(box);
@@ -156,5 +160,5 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       return false;
     } finally { refreshing.delete(id); render(); }
   }
-  return {render, details, detailsDraft:() => detailsDraft, refresh, open, mount, stop, accounts:visibleAccounts, teamLoginMessage};
+  return {render, details, detailsDraft:() => detailsDraft, refresh, open, mount, stop, findAction, accounts:visibleAccounts, teamLoginMessage};
 }

@@ -379,16 +379,17 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 .module-version{margin-top:3px;color:var(--muted);font-size:12px}
 .module-update{padding:10px 12px}
 .module-update .module-description{min-height:40px;align-items:center}
-:is(.module-row,.module-update):has(.module-progress){
+.module-row:has(.module-progress:not([hidden])){
   background:linear-gradient(100deg,var(--accent-soft),color-mix(in srgb,var(--accent) 22%,var(--panel))) left center / var(--received,0%) 100% no-repeat;
   border-radius:6px;
 }
 @media(prefers-reduced-motion:no-preference){
-  :is(.module-row,.module-update):has(.module-progress){transition:background-size .2s ease-out}
+  .module-row:has(.module-progress:not([hidden])){transition:background-size .2s ease-out}
 }
-.module-description:has(.module-progress)>:not(.module-progress){visibility:hidden}
+.module-description:has(.module-progress:not([hidden]))>:is(p,.setting-help){visibility:hidden}
 .module-progress{
-  position:absolute;inset-inline:0;top:50%;transform:translateY(-50%);display:grid;gap:1px;
+  position:absolute;grid-area:1/1/-1/2;inset-inline:0;top:50%;transform:translateY(-50%);
+  overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
   color:var(--muted);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums;
 }
 .module-progress strong{color:var(--text);font-size:13px;font-weight:600}

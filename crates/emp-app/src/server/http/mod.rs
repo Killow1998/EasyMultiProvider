@@ -2,6 +2,7 @@ pub(crate) mod accounts;
 pub(crate) mod body;
 pub(crate) mod catalog;
 pub(crate) mod error;
+pub(super) mod feedback;
 pub(crate) mod gateway;
 pub(crate) mod inference;
 pub(crate) mod inspection;

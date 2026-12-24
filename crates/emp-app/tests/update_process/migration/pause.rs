@@ -37,7 +37,7 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
             "local",
             "startup-confirmation",
             GROUP,
-            &["provider:native:upstream-model".into()],
+            &[("provider:native:upstream-model", "native/model")],
             false,
         )
         .unwrap();

@@ -24,13 +24,21 @@ fn text_part_types(content: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn text_part_text(part: &Map<String, Value>) -> Option<String> {
+fn text_part_text(part: &Map<String, Value>) -> Option<&str> {
     let text = part.get("text").and_then(Value::as_str)?;
     matches!(
         part.get("type").and_then(Value::as_str),
         Some("input_text" | "output_text" | "text")
     )
-    .then(|| text.to_owned())
+    .then_some(text)
+}
+
+fn message(role: &str, content: Value) -> Value {
+    Value::Object(Map::from_iter([
+        ("type".to_owned(), Value::String("message".to_owned())),
+        ("role".to_owned(), Value::String(role.to_owned())),
+        ("content".to_owned(), content),
+    ]))
 }
 
 fn project_content(value: Option<&Value>, index: usize) -> Result<Value, PortableProjectionError> {
@@ -133,7 +141,7 @@ fn instruction_text(
             let mut text = Vec::with_capacity(content.len());
             for part in content {
                 match part {
-                    Value::String(value) => text.push(value.clone()),
+                    Value::String(value) => text.push(value.as_str()),
                     Value::Object(part) if text_part_text(part).is_some() => {
                         text.push(text_part_text(part).unwrap());
                     }
@@ -185,14 +193,10 @@ pub(super) fn portable_input(
     preserve_reasoning_state: bool,
     in_place_tools: bool,
 ) -> Result<(Value, Vec<String>), PortableProjectionError> {
-    let owned;
     let source = match source {
         None | Some(Value::Null) => return Ok((Value::Null, Vec::new())),
         Some(Value::String(value)) => return Ok((Value::String(value.clone()), Vec::new())),
-        Some(Value::Object(value)) => {
-            owned = vec![Value::Object(value.clone())];
-            owned.as_slice()
-        }
+        Some(value @ Value::Object(_)) => std::slice::from_ref(value),
         Some(Value::Array(value)) => value.as_slice(),
         Some(_) => return Err(error(0, "input", "invalid_input")),
     };
@@ -207,8 +211,8 @@ pub(super) fn portable_input(
         let kind = item_type(item);
         match kind.as_str() {
             "agent_message" => {
-                let content = item.get("content").cloned().unwrap_or_else(|| json!([]));
-                let encrypted_part = content.as_array().is_some_and(|parts| {
+                let content = item.get("content");
+                let encrypted_part = content.and_then(Value::as_array).is_some_and(|parts| {
                     parts.iter().any(|part| {
                         part.get("type").and_then(Value::as_str) == Some("encrypted_content")
                     })
@@ -221,11 +225,11 @@ pub(super) fn portable_input(
                         "encrypted_agent_task_requires_plaintext",
                     ));
                 }
-                projected.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": project_content(Some(&content), index)?,
-                }));
+                let content = match content {
+                    Some(content) => project_content(Some(content), index)?,
+                    None => Value::Array(Vec::new()),
+                };
+                projected.push(message("user", content));
             }
             "reasoning" => {
                 if preserve_reasoning_state
@@ -298,11 +302,8 @@ pub(super) fn portable_input(
                     return Err(error(index, &kind, "unsupported_role"));
                 }
                 let default = Value::String(String::new());
-                projected.push(json!({
-                    "type": "message",
-                    "role": role,
-                    "content": project_content(item.get("content").or(Some(&default)), index)?,
-                }));
+                let content = project_content(item.get("content").or(Some(&default)), index)?;
+                projected.push(message(role, content));
             }
             "function_call" | "custom_tool_call" => {
                 let call_id = item

@@ -16,6 +16,8 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
         "/assets/tutorials.css" => include_bytes!("../web/tutorials.css"),
         "/assets/guide.css" => include_bytes!("../web/guide.css"),
         "/assets/copy-notifications.js" => include_bytes!("../web/copy-notifications.js"),
+        "/assets/feedback.js" => include_bytes!("../web/feedback.js"),
+        "/assets/feedback.css" => include_bytes!("../web/feedback.css"),
         "/assets/notifications.js" => include_bytes!("../web/notifications.js"),
         "/assets/notifications.css" => include_bytes!("../web/notifications.css"),
         "/assets/copy-recovery.js" => include_bytes!("../web/copy-recovery.js"),

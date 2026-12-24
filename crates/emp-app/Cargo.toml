@@ -14,6 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+age = { version = "0.11", default-features = false }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 hotpath = { version = "=0.28.3", optional = true, default-features = false }
 base64 = "0.22"
@@ -51,6 +52,8 @@ time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 url = "2.5.7"
+uuid = { version = "1", features = ["serde", "v4"] }
+zip = { version = "4.6", default-features = false }
 
 [features]
 hotpath = ["dep:hotpath", "hotpath/hotpath", "emp-transport/hotpath"]
@@ -80,6 +83,7 @@ zstd = "=0.13.3"
 rustix = { version = "1.1.5", features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-registry = "0.6.1"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

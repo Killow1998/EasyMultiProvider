@@ -31,7 +31,13 @@ cargo xtask package-smoke   # update/rollback (and Linux install) smoke tests
 checks that `EMP --version` matches the Cargo workspace version, and starts the
 built service from an isolated configuration. It checks `/healthz`, completes
 the bootstrap login, and compares the served Web UI bytes with
-`crates/emp-app/web/index.html`. It then assembles the established archive
+`crates/emp-app/web/index.html`. The official Core build sets `EMP_FEEDBACK_URL`
+and `EMP_FEEDBACK_RECIPIENT` (a public age recipient) together. The smoke test
+removes both variables from the service environment and checks that feedback is
+off and that the binary reports the intended destination. It sends no reports.
+Without a configured destination, local export and public drafts still work.
+
+The packager then assembles the established archive
 layout, desktop metadata, platform icons, and SHA-256 sidecars under
 `artifacts/`. The Windows and macOS icons are generated once from
 `assets/branding/easy-multi-provider-icon-1024.png` and committed under

@@ -1,6 +1,6 @@
 //! Passive command receipts access only diagnostics, with completion distinct from
 //! observed effects and client delivery.
-use crate::services::observation::diagnostics::Diagnostics;
+use crate::services::{feedback::Cause, observation::diagnostics::Diagnostics};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,6 +9,10 @@ pub(crate) struct OperationObservation {
     diagnostics: Arc<Diagnostics>,
     started: Instant,
     fields: Value,
+    feedback_epoch: Option<u64>,
+    feedback_classification: Option<(Cause, Option<u16>, bool)>,
+    feedback_suppressed: bool,
+    feedback_automatic: bool,
 }
 
 pub(crate) fn observe<T, E>(
@@ -20,6 +24,10 @@ pub(crate) fn observe<T, E>(
     let mut receipt = OperationObservation {
         diagnostics: Arc::clone(diagnostics),
         started: Instant::now(),
+        feedback_epoch: diagnostics.feedback.epoch(),
+        feedback_classification: None,
+        feedback_suppressed: false,
+        feedback_automatic: false,
         fields: json!({
             "operation_id":crate::util::random_hex(8).ok(), "request_id":request_id, "operation":operation,
             "outcome":"interrupted", "last_stage":"prepare", "stages":[],
@@ -80,6 +88,18 @@ impl OperationObservation {
         self.fields["facts"][name] = json!(value);
     }
 
+    pub(crate) fn feedback(&mut self, cause: Cause, status: Option<u16>, partial: bool) {
+        self.feedback_classification = Some((cause, status, partial));
+    }
+
+    pub(crate) fn automatic_feedback(&mut self) {
+        self.feedback_automatic = true;
+    }
+
+    pub(crate) fn suppress_feedback(&mut self) {
+        self.feedback_suppressed = true;
+    }
+
     pub(crate) fn subject(&mut self, id: &str) {
         self.fields["subject"] = json!(self.diagnostics.journal.pseudonym(id));
     }
@@ -90,6 +110,15 @@ impl Drop for OperationObservation {
         self.fields["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
         self.fields["handler_panicked"] = json!(std::thread::panicking());
         self.emit("operation_finished");
+        if let Some(epoch) = self.feedback_epoch.filter(|_| !self.feedback_suppressed) {
+            self.diagnostics.feedback.observe_operation(
+                epoch,
+                &self.fields,
+                self.feedback_classification,
+                self.fields["subject"].as_str(),
+                self.feedback_automatic,
+            );
+        }
     }
 }
 

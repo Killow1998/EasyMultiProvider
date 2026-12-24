@@ -8,7 +8,47 @@ independent of the host application's version. This policy does not introduce a
 global version rejection: individual operations still check their interfaces.
 Older series leave routine maintenance; their dated acceptance records remain.
 
-## Current target and acceptance (2026-12-18)
+## Current target and acceptance (2026-12-23 UTC)
+
+The maintenance window is **0.176–0.180** after the stable
+[Codex 0.180.0 release](https://github.com/openai/codex/releases/tag/rust-v0.180.0).
+EMP recommends updating a selected engine older than 0.176; it does not reject
+older engines or warn merely because a selected engine is newer than 0.180.
+
+Codex owns [the default approval reviewer](https://github.com/openai/codex/pull/68884).
+With no explicit reviewer, eligible `workspace-write` threads using the
+standard OpenAI endpoint selected Auto Review in the installed Linux engine.
+Both a custom EMP provider and an OpenAI provider pointed at EMP's local URL
+selected manual review. Explicit Auto Review on an EMP endpoint and explicit
+manual review on the standard provider were respected. The standard-address
+cases inspected the configuration without sending a model request.
+Real Codex turns switched from an external model to an aggregate model and
+then to another external model. Injected Guardian requests with the original
+turn identifiers followed each turn's service and used the dedicated review
+model. This checks EMP transport and routing, not Guardian's review verdict.
+
+Through an isolated EMP and synthetic providers, incoming prompt text caused
+[pre-turn compaction](https://github.com/openai/codex/pull/68618) before the next
+generation. It was excluded from the compaction input and appeared exactly
+once in the resumed request. The installed CLI also preserved failed or
+usage-free output across compaction and restart. Background compaction was
+tested with the existing opt-in harness; EMP did not change the feature default.
+
+Explicit `codex exec --effort` and `--service-tier` reached the upstream as
+specified (low/Fast became `low`/`priority`; xhigh/Flex became `xhigh`/`flex`).
+Changing effort at turn start and after process resume also worked in the
+Native, Responses, Chat Completions and Messages route fixtures. Native
+WebSocket reused the warmup response on the same connection; if the synthetic
+peer closed after only a control frame, Codex reconnected and sent the history.
+
+With Codex's modern MCP protocol explicitly enabled, a synthetic read-only
+tool ran once, was polled twice, and emitted two
+[`item/mcpToolCall/progress` updates](https://github.com/openai/codex/pull/68972).
+Its final result reached the model on the same turn. No EMP-side MCP or CLI
+approval defaults changed. These Linux loopback checks do not verify live
+accounts, desktop or cloud clients.
+
+## Previous target and acceptance (2026-12-18)
 
 The maintenance window is **0.175–0.179**. EMP suggests updating runtimes older
 than 0.175. With [Codex 0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0)

@@ -547,6 +547,70 @@ fn cpa_websocket_continues_across_models_and_tools_only_with_the_same_provider_a
 }
 
 #[test]
+fn native_prewarm_can_follow_window_restoration_only_in_the_same_thread() {
+    use emp_test_support::websocket::ClientWebSocket;
+    let upstream = Upstream::start(1024 * 1024);
+    let (directory, server, model) = server(&upstream, false);
+    let mut client = ClientWebSocket::connect(
+        &format!("ws://{}/v1/responses", server.local_addr()),
+        &BTreeMap::from([
+            ("originator".into(), "codex_cli_rs".into()),
+            ("X-EMP-Session".into(), server.session_token()),
+        ]),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let request = |id: &str, window: &str, previous: Option<&str>| {
+        let mut body = small_request(&model, previous, window);
+        body["client_metadata"]["x-codex-turn-metadata"] =
+            Value::String(json!({"thread_id": id, "window_id": window}).to_string());
+        body
+    };
+    let mut warm = request(thread, "startup", None);
+    warm["generate"] = json!(false);
+    warm["input"] = json!([]);
+    let id = completed(turn(&mut client, &warm));
+    let foreign = request(
+        "44444444-4444-4444-8444-444444444444",
+        "restored",
+        Some(&id),
+    );
+    let restored = request(thread, "restored", Some(&id));
+    let mut another_warmup = restored.clone();
+    another_warmup["generate"] = json!(false);
+    for rejected in [foreign, another_warmup] {
+        let error = turn(&mut client, &rejected);
+        assert_eq!(error["error"]["failure_reason"], "scope_mismatch");
+    }
+    let generated = completed(turn(&mut client, &restored));
+    let wrong_window = request(thread, "next", Some(&generated));
+    let error = turn(&mut client, &wrong_window);
+    assert_eq!(error["error"]["failure_reason"], "scope_mismatch");
+    let mut continued = request(thread, "restored", Some(&generated));
+    continued["generate"] = json!(false);
+    let linked_warmup = completed(turn(&mut client, &continued));
+    let error = turn(&mut client, &request(thread, "next", Some(&linked_warmup)));
+    assert_eq!(error["error"]["failure_reason"], "scope_mismatch");
+    client.close();
+    server.shutdown().unwrap();
+    let stats = upstream.traffic.lock().unwrap();
+    assert_eq!(stats.ws_connections, 1);
+    assert_eq!(stats.http_requests, 0);
+    assert_eq!(stats.warmups, 2);
+    assert_eq!(stats.generated_hashes.len(), 1);
+    let journal = crate::tests::internal_events_contract::final_journal(directory.path());
+    assert!(receipts(&journal).into_iter().any(|r| {
+        r["prior_was_prewarm"] == true
+            && r["thread_matches"] == true
+            && r["window_matches"] == false
+            && r["connection_reused"] == true
+            && r["reason"].is_null()
+    }));
+    assert_private(&journal);
+}
+
+#[test]
 fn rejected_scope_route_identity_and_foreign_prior_preserve_isolated_valid_sessions() {
     let upstream = Upstream::start(20 * 1024 * 1024);
     let (directory, server, model) = server(&upstream, false);
