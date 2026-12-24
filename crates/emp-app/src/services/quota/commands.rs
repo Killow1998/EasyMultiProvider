@@ -1,7 +1,7 @@
 //! Explicit quota commands own serialization and reset/read ordering.
 use super::{consume_quota_reset_for_account, refresh_locked_account, with_refresh_target};
-use crate::app::ServerState;
 use crate::services::observation::operation::{OperationObservation, observe};
+use crate::{app::ServerState, services::feedback::Cause};
 use emp_codex::quota::{QuotaError, validated_reset_credit_id, validated_reset_idempotency_key};
 use serde_json::Value;
 
@@ -55,7 +55,16 @@ pub(crate) fn execute(
         },
         |receipt| {
             receipt.subject(account);
-            execute_inner(state, account, command, receipt)
+            let result = execute_inner(state, account, command, receipt);
+            match &result {
+                Err(CommandError::Reset(error) | CommandError::Refresh(error)) => {
+                    observe_quota_error(receipt, error, false);
+                }
+                Err(CommandError::Internal) => receipt.feedback(Cause::Unexpected, None, false),
+                Err(_) => receipt.suppress_feedback(),
+                Ok(_) => {}
+            }
+            result
         },
     )
 }
@@ -115,10 +124,17 @@ fn execute_inner(
     if let Some(outcome) = outcome {
         let (account_snapshot, refresh_error) = match refreshed {
             Ok((account, _)) => (account, Value::Null),
-            Err(error) => (
-                Value::Null,
-                serde_json::json!({"code":error.code(), "message": error.to_string()}),
-            ),
+            Err(error) => {
+                if matches!(outcome.as_str(), "reset" | "alreadyRedeemed") {
+                    observe_quota_error(receipt, &error, true);
+                } else {
+                    receipt.suppress_feedback();
+                }
+                (
+                    Value::Null,
+                    serde_json::json!({"code":error.code(), "message": error.to_string()}),
+                )
+            }
         };
         receipt.check("quota_refreshed", Some(refresh_error.is_null()));
         return Ok(serde_json::json!({
@@ -164,4 +180,29 @@ fn consume_reset(
         },
     );
     Ok(outcome)
+}
+
+pub(super) fn observe_quota_error(
+    receipt: &mut OperationObservation,
+    error: &QuotaError,
+    partial: bool,
+) {
+    let cause = match error.code() {
+        "quota_cancelled" => {
+            receipt.suppress_feedback();
+            return;
+        }
+        "quota_transport_error" | "quota_timeout" => Cause::Network,
+        "quota_auth_required" | "quota_access_denied" => Cause::SignInRequired,
+        "quota_rate_limited" => Cause::QuotaExhausted,
+        "quota_reset_invalid_request"
+        | "quota_runtime_missing"
+        | "quota_runtime_untrusted"
+        | "quota_operation_unavailable" => Cause::Expected,
+        _ => Cause::Unexpected,
+    };
+    let status = error.diagnostics()["http_status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok());
+    receipt.feedback(cause, status, partial);
 }

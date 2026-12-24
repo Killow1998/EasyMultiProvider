@@ -264,6 +264,15 @@ fn assert_missing_summary_output(stream: bool) {
             .any(|record| record["event"] == "route_observation"
                 && record["fields"]["request_id"] == *summary_id)
     );
+    let calls = request(&server, "/api/calls?start=0&end=4102444800", &[&session]);
+    let calls: Value = serde_json::from_str(calls.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let summary = calls["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["route"] == "history_summary" && row["request_id"] == *summary_id)
+        .unwrap();
+    assert_eq!(summary["answer_not_sent"], true);
     assert!(
         !serde_json::to_string(&records)
             .unwrap()

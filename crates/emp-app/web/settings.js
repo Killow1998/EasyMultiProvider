@@ -1,4 +1,4 @@
-function createSettings({draftFor, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, presentationOptions = () => '', collaborationHelp = () => ''}) {
+function createSettings({draftFor, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, presentationOptions = () => '', collaborationHelp = () => '', feedbackSettings = () => ''}) {
   async function openDecisionConnection(back, current = () => true, signal) {
     if (modules?.configurable('gateway') !== false) return modules.openOptions('gateway', back);
     const data = await api('/api/decisions/connection', {signal});
@@ -39,7 +39,7 @@ function createSettings({draftFor, openModal, api, notice, modules = null, $, es
     const decision = modules?.configurable('decision') === false ? '' : `<div class="setting-row"><div><div class="setting-title">${tr('core.decision_models')}</div><p class="setting-help">${esc(state.providers.find(provider => provider.id === state.decision_provider)?.decision_api?.model || tr('core.decision_unconfigured'))}</p></div><button type="button" class="secondary" data-icon="chevron-right" data-decision-open aria-label="${tr('core.decision_models')}"></button></div>`;
     const quit = window.EMP_PREVIEW ? '' : `<div class="setting-row"><div class="setting-title">${t('quit_emp')}</div><button type="button" class="secondary" data-icon="chevron-right" data-quit-open aria-label="${t('quit_emp')}"></button></div>`;
     const rows = {
-      general:presentation + `<div class="setting-row"><div class="setting-title">${tr('icons.title')}</div><button type="button" class="secondary" data-icon="chevron-right" data-app-icon-open aria-label="${tr('icons.title')}"></button></div>` + toggle('auto_enable_on_start', state.auto_enable_on_start !== false, 'models.start_emp_automatically', 'models.enable_emp_when_the_app_opens') + gateway + quit,
+      general:presentation + feedbackSettings() + `<div class="setting-row"><div class="setting-title">${tr('icons.title')}</div><button type="button" class="secondary" data-icon="chevron-right" data-app-icon-open aria-label="${tr('icons.title')}"></button></div>` + toggle('auto_enable_on_start', state.auto_enable_on_start !== false, 'models.start_emp_automatically', 'models.enable_emp_when_the_app_opens') + gateway + quit,
       external:collaboration + toggle('subscription_search', state.subscription_search?.enabled !== false, 'models.codex_web_search_for_external_models', 'models.use_a_codex_subscription_for_external_model_web_searches') + decision,
       native:background + ultra + routing
     };

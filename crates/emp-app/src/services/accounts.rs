@@ -54,12 +54,8 @@ pub(crate) fn regular_file(path: &Path) -> bool {
 }
 
 pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Value {
-    let quota = state
-        .backend
-        .quota
-        .with_native_quota(Value::clone)
-        .unwrap_or(Value::Null);
-    serde_json::json!({
+    let (sample, quota) = state.backend.quota.native_snapshot();
+    let mut account = serde_json::json!({
         "id": "@native",
         "name": "Current Codex login",
         "prefix": "",
@@ -75,7 +71,11 @@ pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Va
             .cloned()
             .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
         "quota": quota,
-    })
+    });
+    if sample != 0 {
+        account["quota_sample"] = sample.into();
+    }
+    account
 }
 
 pub(crate) fn project_public_accounts(state: &ServerState, config: &mut Value) -> Vec<Value> {

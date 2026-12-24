@@ -268,6 +268,10 @@ impl RequestObservation {
         );
     }
 
+    pub(crate) fn preparing_first_response(&self) -> bool {
+        self.fields["operation"] == "responses" && self.execution_started.is_none()
+    }
+
     pub(crate) fn execution_started(&self) -> Instant {
         self.execution_started.unwrap_or(self.started)
     }

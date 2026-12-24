@@ -1,5 +1,5 @@
-use crate::app::ServerState;
 use crate::services::observation::operation::observe;
+use crate::{app::ServerState, services::feedback::Cause};
 use emp_domain::FixedWait;
 use std::time::Duration;
 
@@ -44,6 +44,7 @@ pub(crate) fn prepare_quit(
         if let Err(error) = receipt.step("restore_owned_configuration", || {
             state.backend.integration.restore_owned()
         }) {
+            receipt.feedback(Cause::Unexpected, None, false);
             let (code, message) = match error {
                 crate::error::AppError::NativeRestoreBlocked(reason) => (
                     Some(reason),
@@ -67,12 +68,17 @@ pub(crate) fn prepare_quit(
         });
         receipt.check("native_configuration_restored", native);
         if native == Some(false) {
+            receipt.feedback(Cause::Unexpected, None, false);
             return Err(ShutdownError {
                 code: Some("native_restore_unresolved"),
                 message: "Codex integration is still applied or unresolved. Use Restore Native or resolve the configuration conflict before exiting EMP",
             });
         }
         restore_gate.keep_closed();
+        state
+            .lifecycle
+            .user_quit
+            .store(true, std::sync::atomic::Ordering::Release);
         receipt.fact("service_shutdown", "ready_after_response");
         receipt.check("desktop_effect_verified", None);
         state

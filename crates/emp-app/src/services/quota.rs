@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 pub(crate) struct QuotaState {
-    native: Mutex<Option<Value>>,
+    native: Mutex<(u64, Option<Value>)>,
     history: QuotaHistoryStore,
     sampler_wait: Mutex<()>,
     sampler_condition: Condvar,
@@ -44,7 +44,7 @@ pub(crate) struct QuotaState {
 impl QuotaState {
     pub(crate) fn new(state_root: &Path) -> Self {
         Self {
-            native: Mutex::new(None),
+            native: Mutex::default(),
             history: QuotaHistoryStore::new(state_root.join("quota_history.sqlite3")),
             sampler_wait: Mutex::new(()),
             sampler_condition: Condvar::new(),
@@ -52,7 +52,14 @@ impl QuotaState {
     }
 
     pub(crate) fn with_native_quota<T>(&self, read: impl FnOnce(&Value) -> T) -> Option<T> {
-        self.native.lock().ok()?.as_ref().map(read)
+        self.native.lock().ok()?.1.as_ref().map(read)
+    }
+
+    pub(crate) fn native_snapshot(&self) -> (u64, Option<Value>) {
+        self.native
+            .lock()
+            .map(|current| current.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_native_quota(&self, quota: Option<Value>) -> Result<(), QuotaError> {
@@ -60,7 +67,8 @@ impl QuotaState {
             .native
             .lock()
             .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?;
-        *current = quota;
+        current.0 += 1;
+        current.1 = quota;
         Ok(())
     }
 
@@ -715,13 +723,28 @@ pub(crate) fn refresh_account_serialized(
     state: &ServerState,
     account_id: &str,
 ) -> Result<Value, QuotaError> {
-    with_refresh_target(state, account_id, |replacement, authorized| {
-        authorized?;
-        refresh_locked_account(state, account_id, replacement)
-    })
-    .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))??
-    .public(state, account_id)
-    .map(|(account, _)| account)
+    crate::services::observation::operation::observe(
+        &state.backend.diagnostics,
+        None,
+        "quota_read",
+        |receipt| {
+            receipt.subject(account_id);
+            receipt.automatic_feedback();
+            let result = receipt.step("refresh_quota", || {
+                with_refresh_target(state, account_id, |replacement, authorized| {
+                    authorized?;
+                    refresh_locked_account(state, account_id, replacement)
+                })
+                .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))??
+                .public(state, account_id)
+                .map(|(account, _)| account)
+            });
+            if let Err(error) = &result {
+                commands::observe_quota_error(receipt, error, false);
+            }
+            result
+        },
+    )
 }
 
 #[derive(Clone, Default)]

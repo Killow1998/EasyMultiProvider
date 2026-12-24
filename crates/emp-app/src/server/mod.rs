@@ -122,6 +122,7 @@ pub(crate) struct ServerControl {
     mode: ServerMode,
     pub(crate) admission: Arc<ConnectionAdmission>,
     pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) user_quit: AtomicBool,
     stopped: watch::Sender<Option<(ShutdownReason, DrainInstant)>>,
     drain_clock: DrainClock,
     pub(crate) test_hooks: test_hooks::ServerHooksHandle,
@@ -135,6 +136,7 @@ impl ServerControl {
             admission,
             mode: ServerMode::Http,
             shutdown: Arc::default(),
+            user_quit: AtomicBool::default(),
             stopped: watch::Sender::new(None),
             drain_clock: DrainClock::default(),
             test_hooks: Default::default(),
@@ -202,14 +204,24 @@ async fn serve_http(
     callbacks: Option<TcpListener>,
 ) -> Result<(), ServeError> {
     let router = http_router(state.clone());
-    serve(
+    let stopped = state.lifecycle.signal();
+    let feedback = state
+        .backend
+        .diagnostics
+        .feedback
+        .run(&state.backend.transport.client, stopped);
+    let result = serve(
         listener,
         router,
         state.lifecycle.clone(),
-        Some(state),
+        Some(state.clone()),
         callbacks,
-    )
-    .await
+    );
+    tokio::pin!(result);
+    tokio::select! {
+        outcome = &mut result => outcome,
+        () = feedback => result.await,
+    }
 }
 
 pub(crate) async fn serve_recovery(
@@ -231,6 +243,7 @@ fn http_router(state: Arc<ServerState>) -> Router {
             .merge(http::local_writes::routes())
             .merge(http::usage::routes())
             .merge(http::settings::routes())
+            .merge(http::feedback::routes())
             .merge(http::catalog::routes())
             .merge(http::updates::routes())
             .merge(http::lifecycle::routes())

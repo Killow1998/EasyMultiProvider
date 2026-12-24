@@ -1,6 +1,6 @@
 use crate::VERSION;
 use crate::error::AppError;
-use crate::lifecycle::run_server;
+use crate::lifecycle::{Launch, run_server};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +23,7 @@ pub(crate) enum Cli {
     ApplyUpdate(PathBuf),
     ClaudeTurnComplete(PathBuf),
     PreviewCatalog,
+    Resume,
     ImageMcp {
         base_url: String,
         key_file: PathBuf,
@@ -52,6 +53,12 @@ where
             open_browser: true,
         });
     };
+    if command == "--emp-resume" {
+        if arguments.next().is_some() {
+            return Err("--emp-resume takes no arguments".into());
+        }
+        return Ok(Cli::Resume);
+    }
     if command == "--emp-preview-catalog" {
         if arguments.next().is_some() {
             return Err("Catalog preview reads one JSON object from stdin".into());
@@ -172,7 +179,7 @@ fn serve(
     config: Option<PathBuf>,
     host: Option<String>,
     port: Option<u16>,
-    open_browser: bool,
+    launch: Launch,
 ) -> Result<(), AppError> {
     let config = config.unwrap_or_else(emp_state::config_path);
     let config =
@@ -194,18 +201,19 @@ fn serve(
             Some(&config),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             selected_port,
-            open_browser,
+            launch,
         ) {
             Ok(()) => return Ok(()),
+            Err(AppError::ServiceOwned) if launch == Launch::Login => return Ok(()),
             #[cfg(target_os = "linux")]
             Err(AppError::ServiceOwned)
-                if open_browser && desktop::reopen_healthy(selected_port) =>
+                if launch.opens_browser() && desktop::reopen_healthy(selected_port) =>
             {
                 return Ok(());
             }
             Err(error) => error,
         };
-        if !crate::startup_recovery::recoverable(&error) {
+        if launch == Launch::Login || !crate::startup_recovery::recoverable(&error) {
             return Err(error);
         }
         let external_key = crate::startup_recovery::external_key();
@@ -215,7 +223,7 @@ fn serve(
             );
             return Err(error);
         }
-        if !crate::startup_recovery::run(&config, &error, open_browser, external_key)? {
+        if !crate::startup_recovery::run(&config, &error, launch.opens_browser(), external_key)? {
             return Ok(());
         }
     }
@@ -284,6 +292,7 @@ pub(crate) fn run() -> Result<ExitCode, String> {
                 print!("{message}");
             }
         }
+        Cli::Resume => serve(None, None, None, Launch::Login).map_err(serve_error)?,
         Cli::Control(command) => return command.run(),
         Cli::ImageMcp { base_url, key_file } => image_mcp::run(&base_url, &key_file)?,
         Cli::ClaudeTurnComplete(path) => {
@@ -323,7 +332,14 @@ pub(crate) fn run() -> Result<ExitCode, String> {
             open_browser,
         } => {
             let path = config.clone().unwrap_or_else(emp_state::config_path);
-            if let Err(error) = serve(config, host, port, open_browser) {
+            let launch = if !open_browser {
+                Launch::Server
+            } else if config.is_none() && host.is_none() && port.is_none() {
+                Launch::Desktop
+            } else {
+                Launch::CustomDesktop
+            };
+            if let Err(error) = serve(config, host, port, launch) {
                 let message = serve_error(error);
                 if open_browser && crate::tray::available() {
                     let english = emp_state::load_configuration(Some(&path))

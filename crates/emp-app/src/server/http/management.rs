@@ -129,9 +129,13 @@ where
               Extension(connection): Extension<ConnectionContext>,
               JsonBody(command): JsonBody<T>| async move {
             connection.retain_request_access(access);
-            run_blocking(move || execute(command, &state, connection.request_id()))
-                .await
-                .map_err(|_| EntryError::internal())
+            run_blocking(move || {
+                let request = connection.request_id();
+                let reply = execute(command, &state, request);
+                super::feedback::attach_reference(reply, &state, request)
+            })
+            .await
+            .map_err(|_| EntryError::internal())
         },
     )
 }

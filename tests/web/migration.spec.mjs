@@ -45,8 +45,8 @@ test('U02 迁移模式返回直接父层并保留各自草稿和选择', async (
   await dialog(page).getByRole('button', { name: 'Export', exact: true }).click();
   const second = dialog(page).getByRole('checkbox', { name: 'External API service · second API', exact: true });
   const includeContext = dialog(page).getByRole('checkbox', { name: 'Include subscription model context settings', exact: true });
-  const exportPassword = field(page, 'Migration password', '#shadow_export_password');
-  const confirmPassword = field(page, 'Confirm password', '#shadow_export_password_confirm');
+  const exportPassword = dialog(page).getByLabel('Migration password', {exact:true});
+  const confirmPassword = dialog(page).getByLabel('Confirm password', {exact:true});
   await second.uncheck();
   await includeContext.uncheck();
   await exportPassword.fill('fixture-migration-password');
@@ -55,8 +55,8 @@ test('U02 迁移模式返回直接父层并保留各自草稿和选择', async (
   await expect(dialog(page).getByRole('button', { name: 'Export', exact: true })).toBeVisible();
   await expect(dialog(page).getByRole('button', { name: 'Import', exact: true })).toBeVisible();
   await dialog(page).getByRole('button', { name: 'Import', exact: true }).click();
-  const file = dialog(page).locator('input[type="file"]');
-  const importPassword = field(page, 'Migration password', '#shadow_import_password');
+  const file = dialog(page).getByLabel('Migration file', {exact:true});
+  const importPassword = dialog(page).getByLabel('Migration password', {exact:true});
   await file.setInputFiles({
     name: 'draft.emp', mimeType: 'application/octet-stream', buffer: Buffer.from('draft-only'),
   });
@@ -125,7 +125,7 @@ test('U02 加密文件预览只导入所选服务；提交时禁用 Back 和选�
   await page.getByRole('button', { name: 'Service migration', exact: true }).click();
   await dialog(page).getByRole('button', { name: 'Import', exact: true }).click();
   const file = dialog(page).locator('input[type="file"]');
-  const password = field(page, 'Migration password', '#shadow_import_password');
+  const password = dialog(page).getByLabel('Migration password', {exact:true});
   await file.setInputFiles({ name: 'fixture.emp', mimeType: 'application/octet-stream', buffer: Buffer.from(exported.bundle, 'base64') });
   await password.fill('fixture-migration-password');
   await dialog(page).getByRole('button', { name: 'Open package', exact: true }).click();

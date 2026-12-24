@@ -9,6 +9,10 @@
 .service-identity .account-name{max-width:180px}
 .service-type{color:var(--muted)}
 .service-balance{font-variant-numeric:tabular-nums;white-space:nowrap}
+.service-balance .balance-spinner{display:inline-block;width:10px;height:10px;margin-inline-start:5px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:report-spin .8s linear infinite}
+.balance-warning{color:var(--danger-text)}
+.service-balance .balance-warning{margin-inline-start:5px;font-weight:800}
+@media(prefers-reduced-motion:reduce){.service-balance .balance-spinner{animation:none}}
 .provider-balance-details{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:20px;padding:12px;border:1px solid var(--border);border-radius:7px}
 .provider-balance-details small{display:block;margin-top:4px}
 .service-note{display:block;font-size:11px;color:var(--muted);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

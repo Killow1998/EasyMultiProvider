@@ -225,7 +225,7 @@ function createModuleBackgrounds(host) {
   };
 }
 
-function projectPanelSettings(module, config, selection) {
+function projectPanelSettings(module, config, selection, {draft, serviceId} = {}) {
   const {catalog_models, catalog_families, providers = [], accounts = []} = config;
   const sources = [...providers, ...accounts].map(({id, name}) => ({id, name}));
   switch (module) {
@@ -239,11 +239,14 @@ function projectPanelSettings(module, config, selection) {
         id, display_name, family_id, source_type, source_id
       })),
       catalog_families:catalog_families.map(({id, display_name}) => ({id, display_name}))};
-    case 'decision': return {decision_provider:config.decision_provider, providers:providers
-      .filter(row => row.enabled !== false && row.auth_mode === 'api_key' && row.execution_backend !== 'claude_cli')
-      .map(({id, name, base_url, decision_api}) => ({id, name, base_url,
-        ...(id === (selection ?? config.decision_provider) ? {decision_api} : {})
+    case 'decision': {
+      const eligible = providers.filter(row => row.enabled !== false && row.auth_mode === 'api_key' && row.execution_backend !== 'claude_cli');
+      const restored = eligible.some(provider => provider.id === serviceId) ? serviceId : draft?.selected;
+      const selected = selection ?? restored ?? config.decision_provider;
+      return {decision_provider:config.decision_provider, providers:eligible.map(({id, name, base_url, decision_api}) => ({
+        id, name, base_url, ...(id === selected ? {decision_api} : {})
       }))};
+    }
     default: return {};
   }
 }

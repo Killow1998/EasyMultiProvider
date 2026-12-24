@@ -43,15 +43,18 @@ test('module file loss shows availability and offers to reinstall the quoted ver
     ['en', /files are missing.*unavailable.*Modules → Check for updates.*reinstall the latest version/, /still available.*Modules → Check for updates/],
   ]) {
     for (const active of [false, true]) {
-      const tr = translate(language), actions = [{dataset:{moduleAction:'check_updates',moduleId:'gateway'}}];
-      const form = {querySelectorAll: selector => selector === '[data-module-action]' ? actions : []};
-      const nodes = {modal_body:{firstElementChild:{isConnected:true}},emp_modules:form, modules_open:{classList:{toggle(){}}},module_release_notes:{},
-        module_update:{querySelector:() => ({append(){}}),style:{removeProperty(){}}}};
+      const tr = translate(language);
+      const button = {dataset:{moduleAction:'check_updates',moduleId:'gateway'},matches:() => false};
+      const meter = {setAttribute(){},removeAttribute(){}};
+      const visibleRow = {querySelector:() => meter,querySelectorAll:() => [],scrollIntoView(){},contains:() => false};
+      const form = {querySelector:() => visibleRow,querySelectorAll:() => []};
+      const nodes = {modal_body:{firstElementChild:{isConnected:true}},emp_modules:form,
+        modules_open:{classList:{toggle(){}}},module_release_notes:{}};
       const row = {id:'gateway',enabled:true,active,installed_version:'3.1.0',api3_version:'3.1.0',
         error:'module_artifact_missing',ui:{copy_key:'modules.gateway',icon:'gateway'}};
       const offer = {current_version:'3.1.0',latest_version:'3.1.0',revision:'emp-mod-gateway-api3-v3.1.0:digest',release_notes:''};
       const create = feature('module-settings.js','createModuleSettings',{
-        setTimeout,clearTimeout,document:{querySelectorAll:() => [],createElement:() => ({remove(){}})},
+        setTimeout,clearTimeout,CSS:{escape:value => value},document:{querySelectorAll:() => []},
         releaseHistoryText:() => '',renderReleaseNotes(){},
       });
       let modal, submitted;
@@ -67,7 +70,7 @@ test('module file loss shows availability and offers to reinstall the quoted ver
       await settings.openFresh();
       assert.match(modal.body, active ? available : unavailable);
       await settings.checkHint();
-      await actions[0].onclick();
+      await form.onclick({target:{closest:() => button}});
       assert.equal(modal.label,tr('modules.reinstall'));
       assert.match(modal.body, /3\.1\.0/);
       await modal.confirm();

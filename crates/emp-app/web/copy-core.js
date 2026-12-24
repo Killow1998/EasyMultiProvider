@@ -293,6 +293,8 @@ registerUiCopy({
   "core.quota_query_timed_out_try_again_later": ["额度查询超时，请稍后再试。","Quota query timed out. Try again later."],
   "core.could_not_save_refreshed_credentials_check_local_credential_storage": ["无法保存刷新后的登录凭据，请检查本地凭据存储后重新导入账号。","Could not save refreshed credentials. Check local credential storage, then re-import the account."],
   "core.account_quota_refreshed": ["账户余量已刷新","Account quota refreshed"],
+  "core.quota_already_current": ["已显示更新的额度。","A newer quota reading is already shown."],
+  "core.quota_display_changed": ["额度查询完成，账号配置已变化。","Quota check completed; the account configuration has changed."],
   "core.refresh_failed": ["刷新失败","Refresh failed"],
   "core.no_refreshable_services": ["还没有可刷新服务","No refreshable services"],
   "core.refresh_complete_succeeded_failed": ["刷新完成：成功 {count} 个，失败 {failed} 个","Refresh complete: {count} succeeded, {failed} failed"],

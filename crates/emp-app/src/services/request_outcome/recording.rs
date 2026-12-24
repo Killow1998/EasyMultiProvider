@@ -39,6 +39,7 @@ pub(super) fn finish_request(
         }
         Some(false)
     } else {
+        record_issue(state, &outcome);
         record_route_feedback(state, &outcome);
         let recorded = record_billing(state, &outcome);
         state
@@ -86,4 +87,26 @@ fn record_route_feedback(state: &ServerState, outcome: &RequestOutcome) {
         &state.backend.management_events,
         event,
     );
+}
+
+fn record_issue(state: &ServerState, outcome: &RequestOutcome) {
+    let Some(epoch) = outcome.feedback_epoch else {
+        return;
+    };
+    let diagnostics = &state.backend.diagnostics;
+    if !diagnostics.feedback.is_current(epoch) {
+        return;
+    }
+    let event = &outcome.event;
+    let group = outcome.identity.as_ref().and_then(|route| {
+        let object = route.account_id.as_ref().or(route.provider_id.as_ref())?;
+        let session = event["thread_id"]
+            .as_str()
+            .or_else(|| event["session_id"].as_str())?;
+        let key = json!([route.account_id.is_some(), object, &route.model_id, session]);
+        Some(diagnostics.journal.pseudonym(&key.to_string()))
+    });
+    diagnostics
+        .feedback
+        .observe_call(epoch, event, group.as_deref());
 }

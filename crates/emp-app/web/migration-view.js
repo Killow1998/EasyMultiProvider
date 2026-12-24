@@ -172,8 +172,8 @@ function createMigrationView(getState) {
     </div></div>`;
     const importing = candidate.mode === 'import';
     const chooser = importing && !candidate.token ? `<div class="migration-import-form">
-      <label><span class="migration-field-label">${tr("transfers.migration_file")}${shadowHelp(tr("transfers.choose_a_emp_file_and_enter_its_export_password"))}</span><input type="file" id="shadow_migration_file" accept=".emp"></label>
-      <label><span class="migration-field-label">${tr("core.migration_password")}${shadowHelp(tr("transfers.use_the_export_password_legacy_8_byte_passwords_remain"))}</span><input id="shadow_import_password" type="password" autocomplete="current-password"></label>
+      <div class="migration-field"><div class="migration-field-label"><label for="shadow_migration_file">${tr("transfers.migration_file")}</label>${shadowHelp(tr("transfers.choose_a_emp_file_and_enter_its_export_password"))}</div><input type="file" id="shadow_migration_file" accept=".emp"></div>
+      <div class="migration-field"><div class="migration-field-label"><label for="shadow_import_password">${tr("core.migration_password")}</label>${shadowHelp(tr("transfers.use_the_export_password_legacy_8_byte_passwords_remain"))}</div><input id="shadow_import_password" type="password" autocomplete="current-password"></div>
       <div class="migration-import-actions"><button type="button" class="primary" data-migration-decode>${tr("transfers.open_package")}</button><button type="button" class="secondary" data-migration-demo>${tr("transfers.preview_an_example_import")}</button></div></div>` : '';
     const list = `<div class="migration-workspace"><div class="migration-choices">
       <div class="toolbar"><button type="button" class="secondary" data-migration-all="true">${tr("transfers.select_all")}</button>
@@ -187,8 +187,8 @@ function createMigrationView(getState) {
       <label><input type="checkbox" id="migration_include_rename" ${candidate.includeRename ? 'checked' : ''}>${tr("transfers.include_subscription_model_display_names")}</label></div>`;
     if(candidate.mode==='tunnel')return `<div id="shadow_migration"><div class="migration-panel">${lanMigrationControls(candidate.rows.map(rowHtml).join(''),flags)}</div></div>`;
     const passwords = !importing ? `<div class="migration-passwords">
-      <label><span class="migration-field-label">${tr("core.migration_password")}${shadowHelp(tr("transfers.12_4096_utf_8_bytes_at_least_12_characters"))}</span><input type="password" id="shadow_export_password" autocomplete="new-password"></label>
-      <label><span class="migration-field-label">${tr("transfers.confirm_password")}${shadowHelp(tr("transfers.both_entries_must_match_exactly"))}</span><input type="password" id="shadow_export_password_confirm" autocomplete="new-password"></label></div>` : '';
+      <div class="migration-field"><div class="migration-field-label"><label for="shadow_export_password">${tr("core.migration_password")}</label>${shadowHelp(tr("transfers.12_4096_utf_8_bytes_at_least_12_characters"))}</div><input type="password" id="shadow_export_password" autocomplete="new-password"></div>
+      <div class="migration-field"><div class="migration-field-label"><label for="shadow_export_password_confirm">${tr("transfers.confirm_password")}</label>${shadowHelp(tr("transfers.both_entries_must_match_exactly"))}</div><input type="password" id="shadow_export_password_confirm" autocomplete="new-password"></div></div>` : '';
     return `<div id="shadow_migration"><div class="migration-panel">${candidate.demo ? `<p class="migration-demo-note">${tr("transfers.sample_data_no_services_will_be_saved_or_imported")}</p>` : ''}${chooser}${candidate.rows.length ? list+flags : ''}${passwords}</div></div>`;
   }
   return {services,selections,options,importedNameRows,warningHtml,previewRows,bodyHtml,mergeRules,preferenceRows};

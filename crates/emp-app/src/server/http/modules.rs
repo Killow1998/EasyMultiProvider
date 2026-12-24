@@ -11,8 +11,10 @@ use crate::{
     server::run_blocking,
     services::{
         configuration::{ChangeError, CommittedChange, after_commit, settings},
+        feedback::Cause,
         management_events::Change,
         modules::Action,
+        observation::operation::observe,
     },
 };
 use axum::{
@@ -67,9 +69,10 @@ fn panel_response(module: Module, request: Request<'_>, state: &ServerState) -> 
 }
 
 pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
-    let write = write_route(MethodFilter::POST, |action: ModuleAction, state, _| {
-        action.execute(state)
-    });
+    let write = write_route(
+        MethodFilter::POST,
+        |action: ModuleAction, state, request_id| action.execute(state, request_id),
+    );
     let mut router = Router::new()
         .route(PATH, read_route(module_status).merge(write))
         .route(
@@ -156,7 +159,7 @@ impl ModuleAction {
         })
     }
 
-    pub(crate) fn execute(self, state: &ServerState) -> JsonReply {
+    fn execute(self, state: &ServerState, request_id: Option<&str>) -> JsonReply {
         let updater = &state.lifecycle.updates().manager;
         let Self::Change {
             module,
@@ -172,11 +175,41 @@ impl ModuleAction {
                 }
             };
         };
-        let result = crate::modules::module_policy(state).change_module(
-            module.id(),
-            action,
-            revision.as_deref(),
-            updater,
+        let operation = match action {
+            Action::Install => "module_install",
+            Action::Update => "module_update",
+            Action::Enable => "module_enable",
+            Action::Disable => "module_disable",
+            Action::Uninstall => "module_uninstall",
+        };
+        let result = observe(
+            &state.backend.diagnostics,
+            request_id,
+            operation,
+            |receipt| {
+                receipt.subject(module.id());
+                let result = receipt.step("apply", || {
+                    crate::modules::module_policy(state).change_module(
+                        module.id(),
+                        action,
+                        revision.as_deref(),
+                        updater,
+                    )
+                });
+                if let Err(error) = &result {
+                    let cause = match error.as_str() {
+                        "module_not_installed"
+                        | "module_disable_before_uninstall"
+                        | "module_busy"
+                        | "incompatible_module"
+                        | "module_install_changed" => Cause::Expected,
+                        "network_error" | "module_download_failed" => Cause::Network,
+                        _ => Cause::Unexpected,
+                    };
+                    receipt.feedback(cause, None, false);
+                }
+                result
+            },
         );
         match result {
             Ok(()) => {

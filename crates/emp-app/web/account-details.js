@@ -75,15 +75,14 @@ function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage
   async function saveAccountAlias(element) {
     const view = current, candidate = view.config.copy(), account = candidate.accounts.find(item => item.id === view.id);
     if (!account) return;
-    const name = $('account_alias').value.trim();
+    const node = $('account_alias'), submitted = node.value, name = submitted.trim();
     if (!name) { $('modal_status').textContent = tr("services.enter_a_name"); return; }
-    const node = $('account_alias');
     account.name = name; element.disabled = true;
     try {
       await view.config.save(tr("services.name_saved"), candidate);
       if (current === view) {
         view.config = draftFor(() => openAccountDetails(view.id, view.navigation));
-        node.value = view.config.snapshot.accounts.find(item => item.id === view.id)?.name ?? name;
+        if (node.value === submitted) node.value = view.config.snapshot.accounts.find(item => item.id === view.id)?.name ?? name;
         services.mount({id:view.id, kind:'account', active:'details'});
         element.innerHTML = uiIcon('check');
       }

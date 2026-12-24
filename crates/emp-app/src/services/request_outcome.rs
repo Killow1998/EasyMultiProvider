@@ -51,6 +51,7 @@ struct PendingRequest {
     source_clock: bool,
     buffered: bool,
     prewarm_cancellation: Option<DeliveryCancellation>,
+    feedback_epoch: Option<u64>,
 }
 
 struct RequestOutcome {
@@ -59,6 +60,7 @@ struct RequestOutcome {
     started: Instant,
     aggregate_owner: Option<String>,
     prewarm_cancellation: Option<DeliveryCancellation>,
+    feedback_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -288,6 +290,7 @@ impl<'a> RequestGuard<'a> {
             source_clock: false,
             buffered: crate::services::claude_cli::selected(route),
             prewarm_cancellation: None,
+            feedback_epoch: state.backend.diagnostics.feedback.epoch(),
         };
         Self {
             state,
@@ -413,6 +416,12 @@ impl<'a> RequestGuard<'a> {
                 emp_transport::status_error_class(Some(status)).as_str()
             },
         );
+    }
+
+    pub(super) fn summary_blocked_answer(&mut self, answer_pending: bool) {
+        if answer_pending && let Some(pending) = &mut self.pending {
+            pending.event["answer_not_sent"] = json!(true);
+        }
     }
 
     pub(crate) fn router_error(&mut self, error: &emp_router::RouterError) {
@@ -669,6 +678,7 @@ impl PendingRequest {
             started: self.started,
             aggregate_owner: self.aggregate_owner,
             prewarm_cancellation: self.prewarm_cancellation,
+            feedback_epoch: self.feedback_epoch,
         }
     }
 

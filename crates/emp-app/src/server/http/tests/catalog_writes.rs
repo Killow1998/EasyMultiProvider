@@ -171,14 +171,11 @@ async fn wait_for_balance(
 
 async fn send_balance(
     mut peer: StreamOwned<ServerConnection, emp_test_support::DeadlineIo<std::net::TcpStream>>,
+    status: &'static str,
+    body: &'static [u8],
 ) {
     tokio::task::spawn_blocking(move || {
-        let reply = crate::http::response::response(
-            "HTTP/1.1 200 OK",
-            "application/json",
-            BALANCE_BODY,
-            &[],
-        );
+        let reply = crate::http::response::response(status, "application/json", body, &[]);
         peer.sock
             .set_deadline(&Deadline::after(test_timeout(Duration::from_secs(5))));
         peer.write_all(&reply).unwrap();
@@ -484,7 +481,12 @@ fn catalog_writes_persist_models_and_provider_observations() {
             ),
             async {
                 {
-                    send_balance(wait_for_balance(&balance, &tls).await).await;
+                    send_balance(
+                        wait_for_balance(&balance, &tls).await,
+                        "HTTP/1.1 200 OK",
+                        BALANCE_BODY,
+                    )
+                    .await;
                 }
             },
         );
@@ -703,7 +705,7 @@ fn submitted_catalog_writes_finish_once_after_disconnect() {
             let peer = wait_for_balance(&balance, &tls).await;
             assert!(state.lifecycle.updates().drain_blocked_for_test());
             disconnect_submitted_write(fixture, client, task).await;
-            send_balance(peer).await;
+            send_balance(peer, "HTTP/1.1 200 OK", BALANCE_BODY).await;
             wait_for_write(fixture).await;
 
             let config = get(fixture, address, "/api/config").await;
@@ -737,6 +739,43 @@ fn submitted_catalog_writes_finish_once_after_disconnect() {
             assert_writes_completed_once(&fixture.flushed_journal().await);
         }
     });
+}
+
+#[test]
+fn provider_balance_keeps_the_last_success_on_upstream_failure() {
+    let upstream = listener();
+    let balance = listener();
+    let (tls, root) = fixture_tls(BALANCE_HOST);
+    fixture(upstream.local_addr().unwrap(), balance.local_addr().unwrap(), &root)
+        .run_wire(async |fixture, address| {
+            let balance = AsyncListener::from_std(balance).unwrap();
+            let (successful, ()) = tokio::join!(
+                fixture.post(BALANCE, br#"{"force":true}"#, 200),
+                async {
+                    send_balance(wait_for_balance(&balance, &tls).await, "HTTP/1.1 200 OK", BALANCE_BODY).await;
+                },
+            );
+            let successful_balance = &successful["observation"];
+            let (failed, ()) = tokio::join!(
+                fixture.post(BALANCE, br#"{"force":true}"#, 200),
+                async { send_balance(wait_for_balance(&balance, &tls).await, "HTTP/1.1 401 Unauthorized", b"{}").await },
+            );
+            let failed = &failed["observation"];
+            assert_eq!(failed["error_code"], "balance_access_denied");
+            assert_eq!(failed["balance"], successful_balance["balance"]);
+            assert_eq!(failed["balance_at"], successful_balance["observed_at"]);
+            assert_eq!(get(fixture, address, "/api/config").await["provider_balances"]["deepseek"]["observation"], *failed);
+            let (recovered, ()) = tokio::join!(
+                fixture.post(BALANCE, br#"{"force":true}"#, 200),
+                async {
+                    send_balance(wait_for_balance(&balance, &tls).await, "HTTP/1.1 200 OK",
+                        br#"{"balance_infos":[{"currency":"USD","total_balance":"-0.25"},{"currency":"CNY","total_balance":"0"}]}"#).await;
+                },
+            );
+            assert!(recovered["observation"]["error_code"].is_null());
+            assert_eq!(recovered["observation"]["balance"]["amounts"],
+                json!([{"currency":"USD","available":-0.25},{"currency":"CNY","available":0.0}]));
+        });
 }
 
 fn assert_writes_completed_once(records: &[Value]) {

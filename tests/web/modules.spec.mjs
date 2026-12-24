@@ -8,7 +8,7 @@ const moduleActions = (page, name) => dialog(page)
   .getByRole('button', { name: `Configure ${name}`, exact: true }).locator('..');
 
 async function openModules(page) {
-  await page.getByRole('button', { name: /^(Modules|模组)$/ }).click();
+  await page.getByRole('button', { name: 'Modules', exact: true }).click();
   await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
 }
 
@@ -86,6 +86,16 @@ test(`U06 Decision 面板保存所选服务和模型后真实请求切换上游`
     expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer first-key', model: 'fixture-model' }),
   ]);
   expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([]);
+  await page.evaluate(() => {
+    const panel = customElements.get('emp-module-panel').prototype;
+    const open = panel.open;
+    window.decisionFirstProjections = [];
+    panel.open = function (row, props, host) {
+      window.decisionFirstProjections.push(props.settings.providers
+        .filter(provider => provider.decision_api).map(provider => provider.id));
+      return open.call(this, row, props, host);
+    };
+  });
   await openDecision(page);
   await dialog(page).getByLabel('Default service', { exact: true }).selectOption({ label: 'Second API' });
   await expect(dialog(page).getByLabel('Decision model', { exact: true })).toBeEnabled();
@@ -94,6 +104,7 @@ test(`U06 Decision 面板保存所选服务和模型后真实请求切换上游`
   await back(page);
   await expect(dialog(page).getByLabel('Default service', {exact:true})).toHaveValue('second');
   await expect(dialog(page).getByLabel('Decision model', {exact:true})).toHaveValue('spare-model');
+  expect(await page.evaluate(() => window.decisionFirstProjections)).toEqual([['first'], ['second']]);
   await dialog(page).locator('[data-decision-gateway]').click();
   await expect(dialog(page).locator('#decision_local_key')).toHaveValue(key);
   await back(page);
@@ -438,8 +449,9 @@ for (const leave of ['Back', 'Escape']) {
 
 test('U06 a retired Team approval read cannot issue a notice or schedule another poll', async ({page, context, moduleEmpFactory, teamServer}) => {
   const emp = await moduleEmpFactory({catalog:teamServer.catalog});
-  await emp.login(page);
   await page.clock.install();
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await emp.login(page);
   await page.clock.pauseAt(new Date(Date.now() + 1000));
   await openModules(page);
   await changeModule(page, 'team', 'Team Workspace', 'install');
@@ -1777,23 +1789,69 @@ test('S11c2fix an untouched API3 Decision form follows the refreshed default', a
   expect((await emp.storedConfig()).decision_provider).toBe('second');
 });
 
-test('S11c2fix an earlier accounts read cannot replace a same-revision Native quota receipt', async ({page, emp, responseGates}) => {
+test('U06 Native quota keeps the freshest sample across interleaved reads', async ({page, empFactory, responseGates}) => {
+  const emp = await empFactory({nativeAuth:{tokens:{account_id:'quota-owner', access_token:'synthetic-native-token'}}});
   await emp.login(page);
   await expect.poll(() => page.evaluate(() => !quotaStateBusy)).toBe(true);
   const before = await emp.json('/api/accounts'), id = before.native_account.id;
-  const held = await responseGates('/api/accounts', 'GET', page, {
-    ...before, native_account:{...before.native_account, quota:{updated_at:100}}
-  });
+  const sample = number => ({...before.native_account, quota_sample:number, quota:{updated_at:100, plan_type:number >= 2 ? 'plus' : 'free'}});
+  const background = number => ({...before, native_account:sample(number), refresh_errors:{}});
+  const postPath = '/api/accounts/' + encodeURIComponent(id) + '/quota';
+  const stateSample = () => page.evaluate(() => state.native_account.quota_sample);
+  const postFirst = async (manualSample, backgroundSample) => {
+    let release, arrive;
+    const held = new Promise(resolve => { release = resolve; });
+    const received = new Promise(resolve => { arrive = resolve; });
+    const matchPost = url => url.pathname === postPath;
+    await page.route(matchPost, async route => {
+      arrive();
+      await held;
+      if (manualSample === null) {
+        await route.fulfill({status:401, json:{error:{code:'quota_auth_required', message:'Previous login expired'}}});
+      } else {
+        await route.fulfill({json:{instance:before.instance, revision:before.revision, account:sample(manualSample)}});
+      }
+    });
+    const refresh = page.evaluate(id => refreshAccount(id), id);
+    try {
+      await received;
+      await page.route(url => url.pathname === '/api/accounts', route => route.fulfill({
+        json:background(backgroundSample)
+      }), {times:1});
+      await page.evaluate(() => refreshQuotaState());
+      expect(await stateSample()).toBe(backgroundSample);
+      expect(await page.evaluate(id => refreshErrors[id] ?? null, id)).toBeNull();
+    } finally {
+      release();
+    }
+    expect(await refresh).toBe(manualSample !== null);
+    await page.unroute(matchPost);
+    expect(await stateSample()).toBe(Math.max(manualSample, backgroundSample));
+  };
+  await postFirst(2, 1);
+  await expect(serviceCard(page, 'Native').getByText('Plus', {exact:true})).toBeVisible();
+  await postFirst(3, 4);
+  const held = await responseGates('/api/accounts', 'GET', page, background(5));
   const reading = page.evaluate(() => refreshQuotaState());
   expect((await held.arrived).response.status()).toBe(200);
-  await page.route('**/api/accounts/' + encodeURIComponent(id) + '/quota', route => route.fulfill({json:{
-    instance:before.instance, revision:before.revision, account:{...before.native_account, quota:{updated_at:200}}
+  await page.route(url => url.pathname === postPath, route => route.fulfill({json:{
+    instance:before.instance, revision:before.revision, account:sample(6)
   }}), {times:1});
-  expect(await page.evaluate(id => refreshAccount(id), id)).toBe(true);
-  expect(await page.evaluate(() => state.native_account.quota.updated_at)).toBe(200);
-  held.release();
+  try {
+    expect(await page.evaluate(id => refreshAccount(id), id)).toBe(true);
+    expect(await stateSample()).toBe(6);
+  } finally {
+    held.release();
+  }
   await reading;
-  expect(await page.evaluate(() => state.native_account.quota.updated_at)).toBe(200);
+  expect(await stateSample()).toBe(6);
+  await postFirst(null, 7);
+  expect(await page.evaluate(id => refreshErrors[id] ?? null, id)).toBeNull();
+  await page.route(url => url.pathname === postPath, route => route.fulfill({
+    status:401, json:{error:{code:'quota_auth_required', message:'Current login expired'}}
+  }), {times:1});
+  expect(await page.evaluate(id => refreshAccount(id), id)).toBe(false);
+  expect(await page.evaluate(id => Boolean(refreshErrors[id]), id)).toBe(true);
 });
 
 test('S11c2fix the import configuration read is ordered after the directory refresh', async ({page, empFactory, responseGates}) => {

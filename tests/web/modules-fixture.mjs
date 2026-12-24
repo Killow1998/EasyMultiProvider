@@ -1,9 +1,8 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { constants, readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base, expect, fakeUpstream, freePort, isolatedEnvironment, listen } from './fixtures.mjs';
@@ -78,8 +77,8 @@ export const test = base.extend({
       || url.pathname === '/api/team/discover', route => route.abort());
     await use();
   }, { auto: true }],
-  moduleRelease: async ({ binary }, use, testInfo) => {
-    const root = await mkdtemp(join(tmpdir(), 'emp-web-releases-'));
+  moduleRelease: async ({ binary, sandbox }, use, testInfo) => {
+    const root = await sandbox.directory('releases-');
     const environment = isolatedEnvironment(root);
     await mkdir(environment.HOME, { mode: 0o700 });
     let server;
@@ -200,17 +199,17 @@ export const test = base.extend({
   otherTeamServer: teamServerFixture,
 });
 
-async function teamServerFixture({binary, upstream}, use, testInfo) {
-    const root = await mkdtemp(join(tmpdir(), 'emp-web-team-'));
+async function teamServerFixture({binary, upstream, sandbox}, use, testInfo) {
+    const root = await sandbox.directory('team-');
     const environment = isolatedEnvironment(root);
     await mkdir(environment.HOME, { mode: 0o700 });
     const port = await freePort();
     const password = 'u06-team-password';
-    const child = spawn(join(dirname(binary.path), 'empt-server'),
+    const child = sandbox.spawn(join(dirname(binary.path), 'empt-server'),
       ['serve', '--state', root, '--listen', `127.0.0.1:${port}`], {
         cwd: root, env: { ...environment, EMP_TEAM_SPACE_PASSWORD: password, EMP_TEAM_ADMIN: 'deployment',
           EMP_TEAM_ADMIN_PASSWORD: password, EMP_TEAM_NAME: 'U06 workspace' },
-        detached: true, stdio: ['ignore', 'ignore', 'pipe'],
+        stdio: ['ignore', 'ignore', 'pipe'],
       });
     let log = '', relay, listening = false, startupError;
     const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); });

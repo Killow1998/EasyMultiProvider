@@ -57,7 +57,8 @@ fn receipt_failure_only_marks_usage_unavailable_for_billable_calls() {
     )
     .unwrap();
     for (operation, request_id, billable) in [
-        ("history_summary", "0123456789abcde1", false),
+        ("unbilled", "0123456789abcde0", false),
+        ("history_summary", "0123456789abcde1", true),
         ("responses", "0123456789abcde2", true),
     ] {
         let mut outcome = settlement_outcome(&server, operation, request_id);
@@ -274,6 +275,31 @@ fn request_phases<'a>(records: &'a [Value], request_id: &Value) -> Vec<&'a str> 
         })
         .map(|record| record["fields"]["phase"].as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn codex_does_not_impose_an_undeclared_effort_on_chat_models() {
+    for declared in [false, true] {
+        let upstream = OneShotUpstream::start(chat_answer());
+        let (_directory, server) = configured_server(&upstream.base_url());
+        if declared {
+            let config = server.state.backend.configuration.test_config();
+            config.lock().unwrap()["models"][0]["reasoning_levels"] = json!(["medium", "high"]);
+        }
+        let response = post(
+            &server,
+            "/v1/responses",
+            br#"{"model":"demo/model","input":"hello","reasoning":{"effort":"medium"}}"#,
+            &[&session_header(&server), "Originator: codex_cli_rs"],
+        );
+        assert!(response.contains("private-answer"), "{response}");
+        let sent = upstream.observed().2;
+        assert_eq!(
+            sent.get("reasoning_effort").and_then(Value::as_str),
+            declared.then_some("medium")
+        );
+        server.shutdown().unwrap();
+    }
 }
 
 #[test]
