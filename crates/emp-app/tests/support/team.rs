@@ -1,18 +1,16 @@
-use super::modules::{BuiltModule, ModuleEmp, ModuleRelease, eventually};
+use super::modules::{BuiltModule, ModuleEmp, ModuleRelease, eventually, executable_digest};
 use super::{
     Emp, Response, SseClient, Upstream, WebSocketUpstream, Workspace, http, io_timeout, write_file,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_test_support::{Deadline, OwnedChild, test_timeout};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tempfile::TempDir;
 
 pub const PASSWORD: &str = "team-e2e-password";
@@ -107,9 +105,9 @@ impl TeamServer {
         assert_eq!(health.status, 200, "{}", health.text());
         assert_eq!(health.json(), json!({"ok":true,"mode":"workspace"}));
         eprintln!(
-            "Team server PID={} sha256={:x} port={}",
+            "Team server PID={} sha256={} port={}",
             self.child.as_ref().expect("Team server").id(),
-            Sha256::digest(std::fs::read(&binary).expect("Team binary")),
+            executable_digest(&binary).expect("hash Team binary"),
             self.port
         );
     }
@@ -485,14 +483,7 @@ impl Team {
         let relay = TeamRelay::start(server.port, &subscription);
         let release = ModuleRelease::start(std::slice::from_ref(&current));
         let personal = Upstream::start();
-        let expiry = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_secs()
-            + 86400;
-        let claims = json!({"exp":expiry,"https://api.openai.com/auth":{
-            "chatgpt_account_id":"m03-subscription","chatgpt_plan_type":"pro"}});
-        let token = format!("e30.{}.fixture", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let token = super::subscription_token("m03-subscription", "pro");
         let mut fixture = Self {
             devices: Vec::new(),
             server,

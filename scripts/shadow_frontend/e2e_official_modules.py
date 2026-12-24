@@ -953,8 +953,7 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
         wait_for(lambda: browser.execute('return document.querySelector("#modal_status").textContent.length > 0;'))
         assert release.package_requests == []
         assert next(row for row in admin.api('/api/modules')['modules'] if row['id']=='team') == team_row
-        browser.execute('document.querySelector("#modal_back").click();')
-        wait_for(lambda: browser.execute('return !!document.querySelector(arguments[0]);', update_button))
+        wait_for(lambda: browser.execute('return document.querySelector(arguments[0])?.disabled === false;', update_button))
         browser.execute('document.querySelector(arguments[0]).click();', update_button)
         wait_for(lambda: browser.execute('return document.querySelector("#modal_body").children.length === 2 && !document.querySelector("#module_release_notes");'))
         assert browser.execute('return !document.querySelector("#modules_open").classList.contains("has-update") && document.querySelector("#modal_submit").style.display === "none";')
