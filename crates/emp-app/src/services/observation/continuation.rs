@@ -21,6 +21,8 @@ pub(crate) struct NativeContinuation {
     pub(crate) prior_was_prewarm: Option<bool>,
     pub(crate) upstream_connection_available: Option<bool>,
     pub(crate) scope_matches: Option<bool>,
+    pub(crate) thread_matches: Option<bool>,
+    pub(crate) window_matches: Option<bool>,
     pub(crate) route_matches: Option<bool>,
     pub(crate) identity_matches: Option<bool>,
     pub(crate) connect_attempts: u32,

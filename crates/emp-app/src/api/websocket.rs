@@ -593,6 +593,7 @@ async fn responses_turns(
                 && (!compact || incremental));
         if let Some(reason) = native_session.check_scope(
             stateful,
+            native && request_body["generate"] != false,
             &request_scope,
             request_body.get("previous_response_id"),
             websocket.observation.native_continuation(),

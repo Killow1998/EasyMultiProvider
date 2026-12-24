@@ -38,12 +38,14 @@ pub(super) struct LastResponse {
     pub(super) id: String,
     pub(super) scope: (Option<String>, Option<String>),
     pub(super) prewarm: bool,
+    pub(super) continued: bool,
 }
 
 impl NativeSession {
     pub(in crate::api::websocket) fn check_scope(
         &self,
         stateful: bool,
+        native_generation: bool,
         scope: &(Option<String>, Option<String>),
         previous: Option<&Value>,
         facts: &mut NativeContinuation,
@@ -61,11 +63,22 @@ impl NativeSession {
             .map(|response| response.prewarm);
         facts.upstream_connection_available = Some(self.upstream.is_some());
         facts.scope_matches = last_response.map(|response| scope == &response.scope);
+        facts.thread_matches = last_response.map(|response| scope.0 == response.scope.0);
+        facts.window_matches = last_response.map(|response| scope.1 == response.scope.1);
+        let restored_after_prewarm = native_generation
+            && self.upstream.as_ref().is_some_and(|socket| socket.native)
+            && facts.prior_was_prewarm == Some(true)
+            && facts.thread_matches == Some(true)
+            && scope.0.as_deref().is_some_and(|id| !id.is_empty())
+            && scope.1.as_deref().is_some_and(|id| !id.is_empty())
+            && last_response.is_some_and(|response| {
+                !response.continued && response.scope.1.as_deref().is_some_and(|id| !id.is_empty())
+            });
         let reason = if facts.has_prior && !stateful {
             Some(ContinuationReason::UnsupportedDialect)
         } else if facts.has_prior && facts.local_prior_matches.is_none() {
             Some(ContinuationReason::PriorResponseMismatch)
-        } else if facts.has_prior && facts.scope_matches == Some(false) {
+        } else if facts.has_prior && facts.scope_matches == Some(false) && !restored_after_prewarm {
             Some(ContinuationReason::ScopeMismatch)
         } else {
             None
