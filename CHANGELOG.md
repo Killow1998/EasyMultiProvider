@@ -2,6 +2,72 @@
 
 ## Unreleased
 
+## 0.17.0 (2026-12-24)
+
+### 中文
+
+**问题反馈**
+
+- **不用先录屏，也能回看出错的操作。** 在「设置 → 通用」开启「参与问题反馈」后，EMP 会在本机记录之后发生的问题。点顶栏反馈图标，可查看最近问题，也能直接提建议。默认关闭。
+- **先预览，再决定发什么。** 可以私密发送给维护者、导出 ZIP 或生成公开 Issue 草稿。私密报告在本机加密，云端保留 7 天，每个安装每天可提交 3 份。断网时可以单独为本次报告选择联网后发送。
+
+**桌面与模组**
+
+- **重启后自动回到托盘。** 从桌面打开 EMP 后，如果关机前没有选择「退出 EMP」，下次登录系统时 EMP 会静默启动，不弹出浏览器。选择「退出 EMP」即可取消下次启动。仅关闭网页不会取消。
+- **在模组列表查看更新进度。** 看完更新说明点击「安装更新」，即可回到列表。正在下载的模组用整行背景显示进度，介绍暂时换成下载量和百分比。安装完成后显示新版本并恢复介绍。
+
+**对话与模型修复**
+
+- **修复 Side Chat 首条消息偶发的 400 错误。** 新分支继承已压缩的历史时，即使 Codex 在预热之后才恢复上下文窗口，仍可沿用这条连接，不必为此重传历史。
+- **修复部分自部署模型拒绝首条消息的问题。** 通过 Chat Completions 接入的模型若未声明推理能力和可用档位，EMP 不再把 Codex 继承的推理档位直接传给它。模型明确支持的档位仍可使用。
+- **修复聚合路由切换后自动审查选错别名的问题。** 同一账号配置了多个别名时，审查会跟随对应回合实际使用的来源。
+- **保留正在编辑的内容。** 保存模型别名后继续输入，稍后返回的保存结果不会覆盖新输入。从添加服务返回「决策 API」时，首次打开就会显示刚选的服务。
+
+**用量与数据修复**
+
+- **余额刷新失败时保留上次金额。** DeepSeek、Moonshot/Kimi 等服务会标明上次成功时间和本次错误。手动刷新订阅额度与后台刷新重叠时，迟到的旧结果不再覆盖新值或误报登录失效。
+- **补齐本机统计中遗漏的历史摘要用量。** EMP 会根据已有回执补记，不会重复上报团队。调用详情也会区分上下文压缩、记忆处理、图片和普通对话。
+- **修复 Windows 数据迁移失败。** 迁移时跳过运行锁，保留密钥的私有访问权限，避免迁移后出现配置路径不匹配或无法读取已保存凭据的问题。
+
+**兼容与性能**
+
+- **适配 Codex CLI 0.180。** 维护范围更新为 0.176–0.180。自动审查的默认设置和断线重连仍由 Codex 决定。
+- **查看统计时，对话不必等整张报表生成才完成记账。** 用量账本采用 SQLite WAL，报表读取独立快照，记账复用写连接。计费和交付状态仍在原来的时机提交。生成大报表和转发长消息时也减少了内存复制。
+
+本次仅更新 EMP Core，无需更新模组或团队服务端。
+
+### English
+
+**Feedback**
+
+- **Review a problem without recording your screen.** Turn on **Participate in problem feedback** in **Settings → General** to keep local summaries of new problems. The toolbar icon opens recent problems and lets you suggest a feature. Feedback is off by default.
+- **Preview before sharing.** Send a private report, export a ZIP or draft a public issue. EMP encrypts private reports on your device. The cloud copy expires after seven days. Each installation can send three reports per day. If you are offline, you can queue an individual report for later.
+
+**Desktop and modules**
+
+- **Resume EMP at desktop login.** Leave the desktop app running when you shut down or restart and it will return to the tray at your next login without opening a browser. Choose **Quit EMP** to cancel this. Closing the browser alone does not cancel it.
+- **Track updates in the module list.** Select **Install update** in the release notes to return to the list. The module row fills as the download progresses, with the byte count and percentage in place of the description. Once installed, the row shows the new version and the description returns.
+
+**Conversation and model fixes**
+
+- **Fixed a 400 error on the first message in Side Chat.** When a branch inherits compacted history, Codex can restore the context window after warming up the connection. EMP now reuses that connection without forcing a full history upload.
+- **Fixed first-message failures on some self-hosted models.** If a Chat Completions model declares neither reasoning support nor available effort levels, EMP no longer forwards an effort level inherited from Codex. Explicitly supported levels still work.
+- **Fixed Auto Review using the wrong alias after an aggregate route change.** When several aliases share an account, reviews follow the source used for the corresponding turn.
+- **Keep edits made while saving a model alias.** A late save response no longer overwrites newer input. Returning to Decision API after adding a service also shows the selected service immediately.
+
+**Usage and data fixes**
+
+- **Keep the last known balance when a refresh fails.** Services such as DeepSeek and Moonshot/Kimi show the last successful check and the latest error. When manual and background quota refreshes overlap, late results no longer overwrite newer data or incorrectly flag an expired login.
+- **Recover missing local usage for history summaries.** EMP uses existing receipts without reporting the usage to the team twice. Call details now distinguish compaction, memory processing, image requests and regular conversations.
+- **Fixed data migration on Windows.** EMP skips the running instance’s lock file and preserves private key permissions. Migrated profiles now resolve the correct paths and can read saved credentials.
+
+**Compatibility and performance**
+
+- **Codex CLI 0.180 compatibility.** The maintenance window is now 0.176–0.180. Codex still controls Auto Review defaults and reconnection.
+- **Usage recording no longer waits for an entire report to finish.** The ledger uses SQLite WAL, reads reports from a separate snapshot and reuses the write connection. Usage and delivery status still commit at the same points. EMP also copies less data when preparing large reports and forwarding long messages.
+
+This is a Core-only update. No module or team server update is required.
+
 ## 0.16.12 (2026-12-22)
 
 ### 中文

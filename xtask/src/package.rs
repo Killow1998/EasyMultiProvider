@@ -991,6 +991,8 @@ fn smoke_service(root: &Path, executable: &Path, target: Target) -> Result {
             "EASY_MULTI_PROVIDER_MASTER_KEY_FILE",
             home.join("state/master.key"),
         )
+        .env_remove("EMP_FEEDBACK_URL")
+        .env_remove("EMP_FEEDBACK_RECIPIENT")
         .env_remove("EMP_UPDATE_READY")
         .env_remove("EMP_UPDATE_RESULT")
         .stdin(Stdio::null())
@@ -1074,9 +1076,23 @@ fn smoke_service(root: &Path, executable: &Path, target: Target) -> Result {
             .and_then(|value| value.get("session")?.as_str().map(str::to_owned))
             .filter(|session| status == 200 && !session.is_empty() && !bootstrap.is_empty())
             .ok_or("packaged service bootstrap did not establish a session")?;
-        let (status, _) = http(port, "GET", "/api/config", &[("X-EMP-Session", &session)])?;
+        let headers = [("X-EMP-Session", session.as_str())];
+        let (status, _) = http(port, "GET", "/api/config", &headers)?;
         if status != 200 {
             return Err(format!("packaged session was rejected with HTTP {status}"));
+        }
+        let (status, body) = http(port, "GET", "/api/feedback", &headers)?;
+        if status != 200 {
+            return Err(format!("packaged feedback status returned HTTP {status}"));
+        }
+        let feedback: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+        let expected = std::env::var("EMP_FEEDBACK_URL").ok();
+        if feedback["enabled"] != false
+            || feedback["recipient"].as_str()
+                != expected.as_deref().map(|url| url.trim_end_matches('/'))
+        {
+            return Err("packaged feedback defaults do not match the build".to_owned());
         }
         return Ok(());
     }

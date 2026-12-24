@@ -145,7 +145,8 @@ and `127.0.0.1`. [Network and diagnostics](docs/user-guide.md#troubleshooting)
 
 Closing the browser leaves EMP running. Reopen the WebUI from the tray or macOS
 menu bar. **Restore Native** restores Codex settings and keeps EMP open.
-**Quit EMP** restores settings and exits. [Resuming older conversations](docs/user-guide.md#restore-native-and-resume-a-conversation)
+Leave the desktop app running to resume it silently at your next login.
+**Quit EMP** restores settings, exits, and cancels login startup. [Resuming older conversations](docs/user-guide.md#restore-native-and-resume-a-conversation)
 
 ## Docs
 
@@ -153,8 +154,9 @@ menu bar. **Restore Native** restores Codex settings and keeps EMP open.
 - [Architecture](docs/architecture.md) · [Development workflow](docs/development-sop.md) · [Packaging](docs/packaging.md) · [Document archive](docs/archive.md)
 - [Forwarding](docs/http-forwarding.md) · [Request limits](docs/request-limits.md) · [Subagents](docs/external-collaboration.md) · [Diagnostic logs](docs/diagnostic-journal-spec.md)
 
-[Report a problem](https://github.com/Killow1998/EasyMultiProvider/issues) with your OS, EMP and Codex versions,
-error text and request ID. Review the redacted **Statistics → System diagnostics** report
-before sharing it. Never post credentials, API keys or full configuration files.
+**Reporting a problem?** Turn on **Settings → General → Participate in problem feedback**
+to keep local summaries of future problems. Use the feedback icon to review a report
+before sending it privately, exporting a ZIP or drafting a [public issue](https://github.com/Killow1998/EasyMultiProvider/issues).
+[What gets shared](docs/user-guide.md#feedback)
 
 [Online README](https://github.com/Killow1998/EasyMultiProvider) · [MIT License](LICENSE)

@@ -3,7 +3,7 @@
 [Quick start and downloads](../README.md) · [中文版](user-guide.zh-CN.md) · [Tutorials](tutorials.md)
 
 [Sign-in](#sign-in) · [Providers](#providers) · [Model picker](#model-picker) · [Tools](#tools) ·
-[Statistics](#statistics) · [Migration](#migration) · [Desktop](#desktop) · [Troubleshooting](#troubleshooting) · [Command line](#command-line)
+[Statistics](#statistics) · [Migration](#migration) · [Desktop](#desktop) · [Feedback](#feedback) · [Troubleshooting](#troubleshooting) · [Command line](#command-line)
 
 ## Sign-in
 
@@ -243,8 +243,10 @@ See [usage accounting](usage-accounting.md) and its [verification contracts](usa
 
 DeepSeek and Moonshot/Kimi show account balances beside the model count,
 in the same position as subscription Credits. Their information pages include
-the official billing link. These amounts are separate from EMP's API-equivalent
-usage estimates.
+the official billing link. If a refresh fails, a warning appears next to the
+last known balance. Hover over the balance or open the information page to see
+when it was last checked successfully and why the refresh failed. Balances
+are separate from EMP's API-equivalent usage estimates.
 
 ## Migration
 
@@ -293,6 +295,14 @@ Open WebUI pages then close when the browser allows it; other pages show
 The menu follows the language selected in WebUI. Linux desktops need a
 StatusNotifier-compatible tray or panel.
 
+If you launch EMP from its desktop icon and leave it running when you sign out,
+shut down, or restart, it returns to the tray at your next login without opening
+a browser. **Quit EMP** cancels this. A rejected quit, closing the browser, or
+choosing **Restore Native** does not. Automatic Codex activation is a separate
+setting: it controls what EMP does once running. The OS schedules login items,
+so Remote Control may start first. Headless servers and commands with custom
+configuration files or ports do not register a login item.
+
 Open **Settings → General → EMP icon** to choose the sunglasses icon, a service
 icon in color or monochrome, or a square SVG up to 1 MB. The selection is saved
 on this device and updates the browser tab, tray, desktop shortcuts and
@@ -323,6 +333,11 @@ A red dot on **Check updates** marks an available release. If an older Windows
 version exits during an update without reopening, download `EMP.exe` from
 [Releases](https://github.com/Killow1998/EasyMultiProvider/releases/latest),
 replace the closed executable and open it. Your accounts and settings stay in the user configuration directory.
+
+Select **Install update** in the release notes to return to the module list.
+The module row fills as the download progresses, with the byte count and
+percentage in place of the description. Once installation finishes, the row
+shows the new version and the description returns.
 
 After an interruption, even a forced quit or a reboot, reopen EMP and select
 the same Core or module update or installation again. When the source supports
@@ -364,6 +379,29 @@ then resume the same conversation. `CODEX_HOME` selects the Codex home as usual.
 The tool converts EMP-owned checkpoints. Use the original Native Codex route
 to resume a turn that still needs encrypted agent messages.
 
+## Feedback
+
+Feedback is off by default. Opt in when prompted or open **Settings → General → Participate in problem feedback**.
+EMP keeps local summaries of new problems for up to 30 days. It does not import older logs or send reports when you opt in.
+Network failures appear in the list without lighting up the feedback indicator.
+
+1. Select **Report** next to an error or open **Recent problems** from the feedback icon.
+   Use **Report the current page** even if there was no error.
+2. Check the category and choose whether to include recent page actions. A note, contact email and one screenshot are optional.
+   Hide sensitive details before attaching an image.
+3. Select **Preview report** to check the recipient and contents, then choose how to share it.
+
+| Option | What happens |
+|---|---|
+| Send privately to maintainers | EMP encrypts the report on your device. A report ID confirms delivery. The encrypted copy expires after seven days. Each installation can send three reports daily, resetting at midnight Beijing time (UTC+8). |
+| Export redacted ZIP | Saves a local copy without using a submission. The ZIP is not encrypted and can include your note, email or screenshot. Review it before sharing. |
+| Preview public issue | Makes a draft without notes, email, report IDs or attachments. Copy and review the draft before posting it on GitHub yourself. |
+
+Automatic diagnostics exclude conversation content, credentials and raw logs. If delivery is uncertain, use **Check receipt**
+instead of resubmitting. If the report was not sent, you can choose **Send automatically when online** for that report
+only. You can cancel it or let it expire after seven days. Turning feedback off clears local problem summaries and recent
+feedback actions and cancels unsent reports. It cannot recall delivered reports or delete files you exported.
+
 ## Troubleshooting
 
 ### Proxies
@@ -385,9 +423,8 @@ failures and connection timeouts, with guidance for the corresponding settings.
 - **A call is rate limited or interrupted.** Open **Statistics → Calls**. Read the upstream retry advice and actual attempts. After output or tool activity, check the task result before deciding to retry.
 - **You want to stop using EMP routing.** Open the tray menu or WebUI. Restore Native keeps EMP available; Quit EMP restores settings and ends the service.
 
-For a bug report, include EMP/Codex versions, OS, error text, the matching request
-ID and the redacted report downloaded from **Statistics → System diagnostics**.
-Keep API keys, sign-in credentials and full configuration files out of the report.
+If no [problem summary](#feedback) is available, check **Statistics → System diagnostics** for your current environment.
+Review any details you share and keep credentials, API keys and full configuration files private.
 
 ### Settings recovery
 

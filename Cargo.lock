@@ -1014,7 +1014,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "emp-app"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "age",
  "axum",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "emp-codex"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "emp-context",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "emp-config"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "emp-domain",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "emp-context"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "emp-domain",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "emp-domain"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "regex",
  "serde",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "emp-files"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "atomic-write-file",
  "emp-test-support",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "emp-process"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "rustix",
  "windows-sys 0.61.2",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "emp-protocol"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "regex",
@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "emp-router"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "emp-config",
  "emp-domain",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "emp-state"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "emp-config",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "emp-storage"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "emp-domain",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "emp-test-support"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "emp-domain",
  "emp-transport",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "emp-transport"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "emp-updater"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "emp-domain",
  "emp-files",
@@ -5092,7 +5092,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.16.12"
+version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "emp-files",

@@ -131,7 +131,8 @@ cd EMP
 **如何切回原生 Codex？**
 
 关闭浏览器不会退出 EMP。可以从系统托盘或 macOS 菜单栏重新打开管理页。
-**恢复原生** 会还原 Codex 设置并保留 EMP；**退出 EMP** 会还原设置并结束服务。
+**恢复原生** 会还原 Codex 设置并保留 EMP。桌面版未退出时，下次登录系统会静默恢复托盘。
+**退出 EMP** 会还原设置、结束服务并取消下次登录恢复。
 [续接旧会话](docs/user-guide.zh-CN.md#恢复原生与续接旧会话)
 
 ## 文档
@@ -140,7 +141,8 @@ cd EMP
 - [项目架构](docs/architecture.md) · [开发流程](docs/development-sop.md) · [打包发布](docs/packaging.md) · [文档归档](docs/archive.md)
 - [请求转发](docs/http-forwarding.md) · [请求限制](docs/request-limits.md) · [子代理](docs/external-collaboration.md) · [诊断日志](docs/diagnostic-journal-spec.md)
 
-[反馈问题](https://github.com/Killow1998/EasyMultiProvider/issues)时，请提供操作系统、EMP 和 Codex 版本、
-错误文字和请求 ID。分享 **统计 → 系统诊断** 导出的脱敏报告前请先检查内容，不要公开凭据、API Key 或完整配置文件。
+**遇到问题？** 在 **设置 → 通用 → 参与问题反馈** 开启后，EMP 会在本机记录之后发生的问题。
+点顶栏的反馈图标，预览后可私密发送、导出 ZIP 或起草 [公开 Issue](https://github.com/Killow1998/EasyMultiProvider/issues)。
+[哪些内容会发出去？](docs/user-guide.zh-CN.md#问题反馈)
 
 [在线阅读](https://github.com/Killow1998/EasyMultiProvider/blob/main/README.zh-CN.md) · [MIT 许可证](LICENSE)
