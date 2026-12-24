@@ -11,9 +11,11 @@ pub struct ServiceOwner {
 }
 
 impl ServiceOwner {
+    pub const LOCK_FILENAME: &str = "service.lock";
+
     pub fn acquire(state_root: &Path) -> Result<Self, LockError> {
         let lock = IntegrationFileLock::acquire(
-            &state_root.join("service.lock"),
+            &state_root.join(Self::LOCK_FILENAME),
             Duration::ZERO,
             Duration::ZERO,
         )?;

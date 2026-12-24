@@ -306,7 +306,61 @@ fn team_completion_commits_usage_receipt_and_pending_together() {
 }
 
 #[test]
-fn team_receipt_only_completion_uses_the_persisted_receipt_and_original_event_id() {
+fn history_summary_and_answer_are_charged_once_locally_and_in_team_after_restart() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let path = root.path().join("usage.sqlite3");
+    let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.0));
+    prices.replace(
+        json!({"fixture": {
+            "input_cost_per_token":"0.000001", "output_cost_per_token":"0.000002"
+        }}),
+        1.0,
+    );
+    let ledger = UsageLedger::new(path.clone(), Arc::clone(&prices));
+    for (operation, input, output) in [("history_summary", 7, 3), ("responses", 19, 5)] {
+        let event = json!({
+            "request_id":operation,"route":operation,"usage_category":"subscription",
+            "usage_owner":"account:shared","upstream_model":"fixture","usage_turn":"turn",
+            "usage_response_id":operation,"attempts":1,"success":true,
+            "input_tokens":input,"output_tokens":output,
+            "team_usage":{"scope":"member","share":"shared"}
+        });
+        for _ in 0..2 {
+            ledger
+                .record_completion(&event, 100.0, 98.0, 100.0)
+                .unwrap();
+        }
+    }
+    let assert_totals = |ledger: &UsageLedger| {
+        let totals = &ledger
+            .query_owner(0.0, 200.0, "account:shared", 200.0, None)
+            .unwrap()["totals"];
+        let team = ledger.team_events("member").unwrap();
+        assert_eq!(team.len(), 2);
+        for (field, expected) in [
+            ("input_tokens", 26),
+            ("output_tokens", 8),
+            ("estimated_usd_nanos", 42000),
+        ] {
+            assert_eq!(
+                team.iter()
+                    .map(|(_, e)| e[field].as_u64().unwrap())
+                    .sum::<u64>(),
+                expected
+            );
+        }
+        assert_eq!(totals["requests"], 2, "{totals}");
+        assert_eq!(totals["input_tokens"], 26);
+        assert_eq!(totals["output_tokens"], 8);
+        assert_eq!(totals["cost_nanos"], 42000);
+    };
+    assert_totals(&ledger);
+    drop(ledger);
+    assert_totals(&UsageLedger::new(path, prices));
+}
+
+#[test]
+fn team_receipt_only_uses_the_persisted_receipt_and_original_event_id() {
     let root = emp_test_support::fixture_dir().unwrap();
     let path = root.path().join("usage.sqlite3");
     let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.0));
@@ -317,9 +371,9 @@ fn team_receipt_only_completion_uses_the_persisted_receipt_and_original_event_id
         }}),
         1.0,
     );
-    let ledger = UsageLedger::new(path.clone(), prices);
+    let ledger = UsageLedger::new(path.clone(), Arc::clone(&prices));
     ledger.query_calls(&filter()).unwrap();
-    let db = rusqlite::Connection::open(path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER adjust_receipt AFTER INSERT ON call_records
          WHEN NEW.operation='history_summary'
@@ -339,9 +393,7 @@ fn team_receipt_only_completion_uses_the_persisted_receipt_and_original_event_id
         "input_tokens":7, "output_tokens":3,
         "team_usage":{"scope":"workspace-member-device","share":"shared-account"}
     });
-    ledger
-        .record_completion(&event, 100.0, 98.0, 100.0)
-        .unwrap();
+    ledger.record_call(&event, 98.0, 100.0).unwrap();
     let (count, id): (i64, String) = db
         .query_row(
             "SELECT (SELECT COUNT(*) FROM usage_events),json_extract(facts,'$.usage_event_id')
@@ -368,6 +420,21 @@ fn team_receipt_only_completion_uses_the_persisted_receipt_and_original_event_id
         report["records"][0]
             .get("team_estimated_usd_nanos")
             .is_none()
+    );
+    drop(ledger);
+    let reopened = UsageLedger::new(path, prices);
+    let totals = &reopened
+        .query_owner(0.0, 200.0, "account:shared-identity", 200.0, None)
+        .unwrap()["totals"];
+    assert_eq!(totals["input_tokens"], 11);
+    assert_eq!(totals["output_tokens"], 8);
+    assert_eq!(totals["cost_nanos"], 25_000);
+    assert_eq!(
+        reopened
+            .team_events("workspace-member-device")
+            .unwrap()
+            .len(),
+        1
     );
 }
 
@@ -889,4 +956,88 @@ fn review_filter_separates_calls_before_paging_without_changing_the_selected_mod
         assert_eq!(report["records"][0]["session_kind"], kind);
         assert_eq!(report["records"][0]["model_id"], "selected/chat");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn relocated_ledger_does_not_reuse_the_old_writer_or_report_rows() {
+    use std::fs;
+
+    let root = emp_test_support::fixture_dir().unwrap();
+    let active = root.path().join("active");
+    let replacement = root.path().join("replacement");
+    let prior = root.path().join("prior");
+    let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.0));
+    let open = |directory: &std::path::Path| {
+        UsageLedger::new(directory.join("usage.sqlite3"), prices.clone())
+    };
+    let record = |ledger: &UsageLedger, id: &str, input: i64| {
+        let event = json!({"request_id":id,"route":"responses","usage_category":"external",
+            "usage_owner":"fixture","upstream_model":"fixture","usage_response_id":id,
+            "input_tokens":input,"output_tokens":2,"success":true,"status":200});
+        ledger.record_completion(&event, 100.0, 99.0, 100.0)
+    };
+    let report = |ledger: &UsageLedger| ledger.query_calls(&filter()).unwrap();
+
+    let ledger = open(&active);
+    record(&ledger, "prior", 10).unwrap();
+    assert_eq!(report(&ledger)["records"][0]["request_id"], "prior");
+    assert!(active.join("usage.sqlite3-wal").exists());
+
+    let empty_path = active.join("usage.sqlite3");
+    let displaced_main = active.join("displaced");
+    fs::rename(&empty_path, &displaced_main).unwrap();
+    drop(rusqlite::Connection::open(&empty_path).unwrap());
+    assert!(record(&ledger, "must-not-save", 900).is_err());
+    assert!(ledger.query_calls(&filter()).is_err());
+    fs::rename(displaced_main, empty_path).unwrap();
+
+    let next = open(&replacement);
+    record(&next, "replacement", 20).unwrap();
+    drop(next);
+    fs::rename(&active, &prior).unwrap();
+    fs::rename(&replacement, &active).unwrap();
+    record(&ledger, "new", 30).unwrap();
+    let current = report(&ledger);
+    assert_eq!(current["total"], 2);
+    assert_eq!(current["summary"]["input_tokens"], 50);
+    drop(ledger);
+
+    let original = report(&open(&prior));
+    assert_eq!(original["total"], 1);
+    assert_eq!(original["records"][0]["request_id"], "prior");
+    assert_eq!(original["summary"]["input_tokens"], 10);
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_ledger_companions_do_not_replace_or_change_their_targets() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = emp_test_support::fixture_dir().unwrap();
+    let path = root.path().join("usage.sqlite3");
+    let sentinel = root.path().join("outside");
+    fs::write(&sentinel, b"unchanged").unwrap();
+    let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.0));
+    let ledger = UsageLedger::new(path, prices);
+    let event = json!({"request_id":"fixture","route":"responses","success":true});
+
+    for file in emp_storage::usage::ledger::USAGE_DATABASE_COMPANIONS {
+        let companion = root.path().join(file);
+        symlink(&sentinel, &companion).unwrap();
+        assert!(ledger.record_call(&event, 99.0, 100.0).is_err());
+        assert!(companion.is_symlink());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+        fs::remove_file(companion).unwrap();
+    }
+    ledger.record_call(&event, 99.0, 100.0).unwrap();
+    let companion = root.path().join("usage.sqlite3-wal");
+    let captured = root.path().join("captured-wal");
+    fs::rename(&companion, &captured).unwrap();
+    fs::hard_link(&sentinel, &companion).unwrap();
+    assert!(ledger.record_call(&event, 99.0, 100.0).is_err());
+    drop(ledger);
+    assert_eq!(fs::read(&companion).unwrap(), b"unchanged");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+    fs::rename(captured, companion).unwrap();
 }

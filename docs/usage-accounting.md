@@ -451,8 +451,19 @@ nonempty usage database is backed up as `usage.pre-v011.sqlite3` before adding
 the history index columns; SQLite commits schema and checkpoint changes
 transactionally. The original `.codex` files are never modified. Usage is local
 installation history and is not included in `.emp` configuration exports.
-For an offline backup, exit EMP cleanly and copy the usage database and price
-cache. An older EMP build ignores these additional files on rollback.
+
+### Backing up usage
+
+The ledger uses SQLite write-ahead logging (WAL). Recent committed usage can
+still be in `usage.sqlite3-wal`, not yet in `usage.sqlite3`. Do not delete the
+`-wal` or `-shm` files or copy just the main database while EMP is running.
+EMP's data migration takes a consistent SQLite snapshot, including committed
+usage that has not yet reached the main file.
+
+For a manual offline backup, choose **Quit EMP** and wait for it to exit.
+Copy `usage.sqlite3`, any remaining `usage.sqlite3-wal` alongside it, and
+`api_prices.json` if present. After a forced shutdown, let EMP reopen the
+ledger and quit normally before making the backup.
 
 ## Verification
 

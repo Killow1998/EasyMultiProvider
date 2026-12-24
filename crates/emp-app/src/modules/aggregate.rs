@@ -143,17 +143,20 @@ pub(super) fn resolve(
             })?;
         let caller = header("x-emp-caller-id").unwrap_or("local");
         let ledger = &state.backend.usage.ledger;
-        let original_owner = if guardian {
-            ledger
-                .bound_aggregate_owner(caller, thread, requested)
-                .map_err(|_| unavailable())?
+        let binding = if guardian {
+            Some(
+                ledger
+                    .aggregate_binding(caller, thread, requested)
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(original_unavailable)?,
+            )
         } else {
             None
         };
-        if guardian && original_owner.is_none() {
-            return Err(original_unavailable());
-        }
-        let prior_source = prior.and_then(|call| call["aggregate_source"].as_str());
+        let original_owner = binding.as_ref().map(|binding| binding.owner.as_str());
+        let prior_source = prior
+            .and_then(|call| call["aggregate_source"].as_str())
+            .or_else(|| binding.as_ref()?.source.as_deref());
         let policy = group["policy"]
             .as_str()
             .and_then(Policy::parse)
@@ -181,7 +184,7 @@ pub(super) fn resolve(
             let route = match resolve(config) {
                 Ok(route) => route,
                 Err(error) => {
-                    if let Some(original) = original_owner.as_deref() {
+                    if let Some(original) = original_owner {
                         original_denial = original_denial.or_else(|| {
                             modules.projected_route_denial(config, &error, |config| {
                                 let route = resolve(config)?;
@@ -248,7 +251,7 @@ pub(super) fn resolve(
                         .flatten()
                     else {
                         let revoked_original_share = original_owner.is_some()
-                            && account["retained_identity"].as_str() == original_owner.as_deref();
+                            && account["retained_identity"].as_str() == original_owner;
                         if revoked_original_share {
                             let budget_owner = context.budget_owner(state);
                             original_denial = original_denial
@@ -270,8 +273,8 @@ pub(super) fn resolve(
                     Source::Provider,
                 ),
             };
-            if let Some(original) = &original_owner {
-                if &owner == original {
+            if let Some(original) = original_owner {
+                if owner == original {
                     originals.push((source, route, owner));
                 }
                 continue;
@@ -295,22 +298,20 @@ pub(super) fn resolve(
                 return Err(original_denial
                     .map_or_else(original_unavailable, RequestPreparationError::TeamAccess));
             }
-            let parent_record_for_shared_account = (originals.len() > 1)
-                .then(|| crate::services::auto_review::conversation_route(state, incoming).ok())
-                .flatten();
-            let index = parent_record_for_shared_account
-                .as_ref()
-                .and_then(|call| call["aggregate_source"].as_str())
-                .and_then(|recorded| {
-                    originals
-                        .iter()
-                        .position(|(source, ..)| *source == recorded)
-                })
-                .unwrap_or(0);
+            let index = if originals.len() == 1 {
+                0
+            } else {
+                let parent = crate::services::auto_review::conversation_route(state, incoming)
+                    .map_err(RequestPreparationError::Route)?;
+                originals
+                    .iter()
+                    .position(|(source, ..)| parent["aggregate_source"] == *source)
+                    .ok_or_else(original_unavailable)?
+            };
             let (_, route, owner) = originals.swap_remove(index);
             (route, owner)
         } else {
-            let (plan, owners) = planner
+            let (plan, bindings) = planner
                 .call_until::<Result<BindingPlan, String>, _>(
                     PLAN,
                     Request { policy, candidates },
@@ -319,17 +320,19 @@ pub(super) fn resolve(
                 .and_then(std::convert::identity)
                 .and_then(|plan| {
                     let mut seen_owners = BTreeSet::new();
-                    let owners = plan
+                    let bindings = plan
                         .candidate_ids
                         .iter()
                         .map(|id| {
-                            let (_, owner) = routes.get(id.as_str())?;
-                            seen_owners.insert(owner.as_str()).then(|| owner.clone())
+                            let (route, owner) = routes.get(id.as_str())?;
+                            seen_owners
+                                .insert(owner.as_str())
+                                .then_some((owner.as_str(), route.requested_model.as_str()))
                         })
                         .collect::<Option<Vec<_>>>()
-                        .filter(|owners| !owners.is_empty())
+                        .filter(|bindings| !bindings.is_empty())
                         .ok_or("invalid_module_reply")?;
-                    Ok((plan, owners))
+                    Ok((plan, bindings))
                 })
                 .map_err(|error| {
                     if error == "mixed_subscription_plans" {
@@ -341,7 +344,7 @@ pub(super) fn resolve(
                     }
                 })?;
             let index = ledger
-                .bind_aggregate(caller, thread, requested, &owners, plan.rotate)
+                .bind_aggregate(caller, thread, requested, &bindings, plan.rotate)
                 .map_err(|_| unavailable())?;
             routes
                 .remove(plan.candidate_ids[index].as_str())

@@ -98,17 +98,17 @@ impl UsageLedger {
             .collect::<Vec<_>>()
             .join(",")
             + ", COUNT(*) AS requests, SUM(input_tokens IS NOT NULL AND output_tokens IS NOT NULL) AS reported_requests, SUM(input_tokens IS NOT NULL) AS input_reports, SUM(output_tokens IS NOT NULL) AS output_reports, SUM(cached_input_tokens IS NOT NULL) AS cache_reports, SUM(reasoning_tokens IS NOT NULL) AS reasoning_reports, SUM(cost_nanos IS NOT NULL AND price_issue IS NULL) AS priced_requests, SUM(cost_nanos IS NULL OR price_issue IS NOT NULL) AS unpriced_requests, SUM(COALESCE(cost_nanos,0)) AS cost_nanos";
-        let guard = self.lock.lock().map_err(|_| UsageError)?;
-        let connection = self.connect()?;
+        let connection = self.reader()?;
         let connection = read_cache::QueryConnection::new(&connection, cancelled)?;
         connection.execute_batch("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048")?;
+        let snapshot = connection.unchecked_transaction()?;
         let lifetime = progress.is_some();
         let details = if lifetime {
             ""
         } else {
             "observed_at,origin,usage_turn,route_model,"
         };
-        connection.execute(
+        snapshot.execute(
             &format!(
                 "CREATE TEMP TABLE selected_usage AS
                       SELECT {details}category,owner,model,service_tier,price_issue,cost_nanos,{}
@@ -118,19 +118,28 @@ impl UsageLedger {
             params_from_iter(&parameters),
         )?;
         let first: Option<f64> = match owner {
-            Some(owner) => connection.query_row(
+            Some(owner) => snapshot.query_row(
                 "SELECT MIN(observed_at) FROM usage_events WHERE owner = ?",
                 params![owner],
                 |row| row.get(0),
             )?,
-            None => {
-                connection.query_row("SELECT MIN(observed_at) FROM usage_events", [], |row| {
-                    row.get(0)
-                })?
-            }
+            None => snapshot.query_row("SELECT MIN(observed_at) FROM usage_events", [], |row| {
+                row.get(0)
+            })?,
         };
+        let unmatched: i64 = if lifetime {
+            0
+        } else {
+            snapshot.query_row(
+                "SELECT COUNT(*) FROM selected_usage h WHERE h.origin='history' AND h.usage_turn!=''
+                 AND EXISTS(SELECT 1 FROM usage_events r WHERE r.origin='realtime'
+                     AND r.usage_turn=h.usage_turn AND r.route_model=h.route_model)",
+                [],
+                |row| row.get(0),
+            )?
+        };
+        snapshot.commit()?;
         if let Some(progress) = progress {
-            drop(guard);
             let count: i64 =
                 connection
                     .query_row("SELECT COUNT(*) FROM selected_usage", [], |row| row.get(0))?;
@@ -162,7 +171,10 @@ impl UsageLedger {
         };
         let groups = grouped("category,owner,model,service_tier")?;
         if lifetime {
-            return Ok(json!({"groups":groups,"first_record_at":first}));
+            return Ok(Value::Object(Map::from_iter([
+                ("groups".to_owned(), Value::Array(groups)),
+                ("first_record_at".to_owned(), json!(first)),
+            ])));
         }
         let sources = grouped("origin")?;
         let periods = rows(
@@ -185,7 +197,6 @@ impl UsageLedger {
             [],
             |row| row.get(0),
         )?;
-        let unmatched:i64=connection.query_row("SELECT COUNT(*) FROM selected_usage h WHERE h.origin='history' AND h.usage_turn!='' AND EXISTS(SELECT 1 FROM usage_events r WHERE r.origin='realtime' AND r.usage_turn=h.usage_turn AND r.route_model=h.route_model)",[],|row|row.get(0))?;
         let mut totals = Map::new();
         for field in TOKEN_FIELDS.into_iter().chain([
             "requests",
@@ -204,8 +215,25 @@ impl UsageLedger {
                 .ok_or(UsageError)?;
             totals.insert(field.into(), json!(total));
         }
-        Ok(
-            json!({"start":start,"end":end,"category":category,"totals":totals,"groups":groups,"periods":periods,"issues":issues,"unpriced_models":unpriced_models,"first_record_at":first,"sources":sources,"unmatched_overlap":unmatched,"uncorrelated_realtime":uncorrelated,"write_error":self.write_error.load(Ordering::Acquire),"pricing":self.prices.snapshot(now),"currency":"USD"}),
-        )
+        Ok(Value::Object(Map::from_iter([
+            ("start".to_owned(), start.into()),
+            ("end".to_owned(), end.into()),
+            ("category".to_owned(), category.into()),
+            ("totals".to_owned(), Value::Object(totals)),
+            ("groups".to_owned(), Value::Array(groups)),
+            ("periods".to_owned(), Value::Array(periods)),
+            ("issues".to_owned(), Value::Array(issues)),
+            ("unpriced_models".to_owned(), Value::Array(unpriced_models)),
+            ("first_record_at".to_owned(), json!(first)),
+            ("sources".to_owned(), Value::Array(sources)),
+            ("unmatched_overlap".to_owned(), unmatched.into()),
+            ("uncorrelated_realtime".to_owned(), uncorrelated.into()),
+            (
+                "write_error".to_owned(),
+                self.write_error.load(Ordering::Acquire).into(),
+            ),
+            ("pricing".to_owned(), self.prices.snapshot(now)),
+            ("currency".to_owned(), "USD".into()),
+        ])))
     }
 }

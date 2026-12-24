@@ -217,6 +217,7 @@ fn codex_effort_updates_survive_external_projection_and_native_pass_through() {
             &mut route,
             request.as_object_mut().unwrap(),
             None,
+            true,
         )
         .unwrap();
         if name == "native-unchanged" {
@@ -252,6 +253,7 @@ fn external_request_preparation_applies_summary_policy_once_and_keeps_unknown_fi
             &mut route,
             body.as_object_mut().unwrap(),
             None,
+            false,
         )
         .expect("prepare request snapshot");
         let model = route.model.value();

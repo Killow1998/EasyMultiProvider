@@ -61,8 +61,8 @@ impl UsageLedger {
     }
 
     pub fn team_tail(&self, scopes: &[String]) -> Result<Option<String>> {
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        let db = self.connect()?;
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+        let db = self.database(&mut writer)?.reader()?;
         Ok(db
             .query_row(
                 "SELECT event_id FROM team_outbox WHERE scope IN (SELECT value FROM json_each(?))
@@ -78,8 +78,8 @@ impl UsageLedger {
         scopes: &[String],
         through: Option<&str>,
     ) -> Result<Vec<(String, Value)>> {
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        let db = self.connect()?;
+        let mut writer = self.writer.lock().map_err(|_| UsageError)?;
+        let db = self.database(&mut writer)?.reader()?;
         let mut statement = db.prepare(
             "WITH authorized AS (SELECT value FROM json_each(?1))
              SELECT event_id,payload FROM team_outbox WHERE scope IN authorized
@@ -105,12 +105,13 @@ impl UsageLedger {
     }
 
     pub fn ack_team_events(&self, scopes: &[String], ids: &[&str]) -> Result<()> {
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        self.connect()?.execute(
-            "DELETE FROM team_outbox WHERE scope IN (SELECT value FROM json_each(?))
-             AND event_id IN (SELECT value FROM json_each(?))",
-            params![json!(scopes).to_string(), json!(ids).to_string()],
-        )?;
-        Ok(())
+        self.write(|connection| {
+            connection.execute(
+                "DELETE FROM team_outbox WHERE scope IN (SELECT value FROM json_each(?))
+                 AND event_id IN (SELECT value FROM json_each(?))",
+                params![json!(scopes).to_string(), json!(ids).to_string()],
+            )?;
+            Ok(())
+        })
     }
 }

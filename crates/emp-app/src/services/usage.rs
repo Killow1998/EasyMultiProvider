@@ -5,7 +5,7 @@ use crate::lifecycle::after_ready;
 use crate::util::system_now;
 use emp_codex::usage_history::UsageHistoryScanner;
 use emp_state::usage::{
-    ledger::{UsageError, UsageLedger},
+    ledger::{USAGE_DATABASE_NAME, UsageError, UsageLedger},
     pricing::{PRICE_INTERVAL, PRICE_URL, PriceCatalog},
 };
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ impl UsageState {
             system_now(),
         ));
         Self {
-            ledger: Arc::new(UsageLedger::new(root.join("usage.sqlite3"), prices)),
+            ledger: Arc::new(UsageLedger::new(root.join(USAGE_DATABASE_NAME), prices)),
             sessions: Default::default(),
             tool_timings: Default::default(),
             history: UsageHistoryScanner::default(),

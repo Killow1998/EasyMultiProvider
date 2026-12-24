@@ -9,7 +9,7 @@ pub(super) struct ReadCache {
 }
 
 pub(super) struct CachedRows {
-    connection: Connection,
+    connection: database::Database,
     range: Option<(f64, f64)>,
     hours: BTreeMap<i64, i64>,
 }
@@ -25,15 +25,22 @@ impl CachedRows {
         snapshot: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<(QueryConnection<'a>, T)> {
         let std::ops::Range { start, end } = range;
-        let _guard = ledger.lock.lock().map_err(|_| UsageError)?;
-        if slot.is_none() {
-            let connection = ledger.connect()?;
-            connection.execute_batch("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048")?;
-            *slot = Some(Self {
-                connection,
-                range: None,
-                hours: BTreeMap::new(),
-            });
+        {
+            let mut writer = ledger.writer.lock().map_err(|_| UsageError)?;
+            let database = ledger.database(&mut writer)?;
+            if slot
+                .as_ref()
+                .is_none_or(|cached| cached.connection.files != database.files)
+            {
+                *slot = None;
+                let connection = database.reader()?;
+                connection.execute_batch("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048")?;
+                *slot = Some(Self {
+                    connection,
+                    range: None,
+                    hours: BTreeMap::new(),
+                });
+            }
         }
         let cached = slot.as_mut().unwrap();
         let connection = QueryConnection::new(&cached.connection, cancelled)?;
@@ -148,6 +155,74 @@ impl Drop for QueryConnection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emp_test_support::{Deadline, Observation, test_timeout};
+    use std::time::Duration;
+
+    #[test]
+    fn report_snapshot_does_not_block_receipts_and_refreshes_after_commit() {
+        let root = emp_test_support::fixture_dir().unwrap();
+        let ledger = Arc::new(UsageLedger::new(
+            root.path().join("usage.db"),
+            Arc::new(PriceCatalog::new(root.path().join("prices.json"), 0.0)),
+        ));
+        ledger
+            .record_call(
+                &json!({"request_id":"first", "route":"responses"}),
+                1.0,
+                2.0,
+            )
+            .unwrap();
+        let tables = &[(
+            "cached_rows",
+            "SELECT started_at AS at FROM call_records WHERE started_at >= ?1 AND started_at < ?2",
+        )];
+        let count = |connection: &Connection| {
+            Ok(
+                connection.query_row("SELECT COUNT(*) FROM cached_rows", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            )
+        };
+        let mut cache = None;
+        let writer = Arc::clone(&ledger);
+        let commit = Observation::spawn(move |probe| {
+            probe.observe(|_| {
+                writer.record_call(
+                    &json!({"request_id":"second", "route":"responses"}),
+                    3.0,
+                    4.0,
+                )
+            });
+        });
+        let (_, snapshot_count) = CachedRows::select(
+            &mut cache,
+            &ledger,
+            tables,
+            "at",
+            0.0..60.0,
+            None,
+            |snapshot| {
+                commit
+                    .begin(
+                        Deadline::after(test_timeout(Duration::from_secs(5))),
+                        "a report snapshot must not block the next receipt",
+                    )
+                    .wait()
+                    .unwrap()?;
+                let live_count =
+                    snapshot.query_row("SELECT COUNT(*) FROM call_records", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?;
+                assert_eq!(live_count, 1);
+                count(snapshot)
+            },
+        )
+        .unwrap();
+        assert_eq!(snapshot_count, 1);
+        let (_, refreshed) =
+            CachedRows::select(&mut cache, &ledger, tables, "at", 0.0..60.0, None, count).unwrap();
+        assert_eq!(refreshed, 2);
+    }
 
     #[test]
     fn cancelling_materialization_rolls_back_and_releases_the_cached_connection() {
@@ -156,7 +231,11 @@ mod tests {
             root.path().join("usage.db"),
             Arc::new(PriceCatalog::new(root.path().join("prices.json"), 0.0)),
         );
-        let connection = ledger.connect().unwrap();
+        let connection = ledger
+            .database(&mut ledger.writer.lock().unwrap())
+            .unwrap()
+            .reader()
+            .unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop = cancelled.clone();
@@ -226,7 +305,11 @@ mod tests {
             root.path().join("usage.db"),
             Arc::new(PriceCatalog::new(root.path().join("prices.json"), 0.0)),
         );
-        let connection = ledger.connect().unwrap();
+        let connection = ledger
+            .database(&mut ledger.writer.lock().unwrap())
+            .unwrap()
+            .reader()
+            .unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE source(at REAL); INSERT INTO source VALUES (1),(10),(29),(30),(39)",

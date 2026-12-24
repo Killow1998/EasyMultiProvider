@@ -79,9 +79,11 @@ pub(crate) fn prepare_with_config(
             RouteResolutionError::AutoReviewUnavailable,
         ));
     }
-    let prior = if let Some(headers) = guardian.filter(|headers| {
-        classifier || model == "codex-auto-review" || headers.contains_key("x-codex-parent-turn-id")
-    }) {
+    let parent_turn =
+        guardian.is_some_and(|headers| headers.contains_key("x-codex-parent-turn-id"));
+    let prior = if let Some(headers) =
+        guardian.filter(|_| classifier || model == "codex-auto-review" || parent_turn)
+    {
         let prior = auto_review::conversation_route(state, headers)
             .map_err(RequestPreparationError::Route)?;
         request.insert("model".into(), prior["route_model"].clone());
@@ -135,7 +137,7 @@ pub(crate) fn prepare_with_config(
         request,
         context.reborrow(),
         catalog.as_ref().map(|index| &index.catalog),
-        prior.as_ref(),
+        prior.as_ref().filter(|_| parent_turn),
     );
     if budget_owner.deadline_elapsed() {
         return Err(RequestPreparationError::TeamAccess(
@@ -153,14 +155,22 @@ pub(crate) fn prepare_with_config(
             RequestPreparationError::Route(error)
         })?,
     };
-    if let Some(prior) = prior
-        && (prior["provider_id"] != route.provider_id
+    if let Some(prior) = prior {
+        let previous = prior.get("aggregate_source");
+        let current = route.model.value().get("_emp_aggregate_source");
+        let same_source = if parent_turn {
+            previous == current
+        } else {
+            previous.is_some() == current.is_some()
+        };
+        if prior["provider_id"] != route.provider_id
             || prior["upstream_model"] != route.upstream_model
-            || prior.get("aggregate_source") != route.model.value().get("_emp_aggregate_source"))
-    {
-        return Err(RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(
-            "The conversation's original Auto Review source is unavailable. 自动审查无法使用当前对话原来的服务。".into(),
-        )));
+            || !same_source
+        {
+            return Err(RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(
+                "The conversation's original Auto Review source is unavailable. 自动审查无法使用当前对话原来的服务。".into(),
+            )));
+        }
     }
     let tier = request.get("service_tier").and_then(Value::as_str);
     modules
@@ -178,7 +188,10 @@ pub(crate) fn prepare_with_config(
     } else {
         None
     };
-    prepare_external_request(&config, &mut route, request, pool_model.as_ref())?;
+    let codex = context
+        .incoming
+        .is_some_and(crate::services::events::codex_client);
+    prepare_external_request(&config, &mut route, request, pool_model.as_ref(), codex)?;
     Ok(PreparedRequest {
         config,
         route,
@@ -192,6 +205,7 @@ fn prepare_external_request(
     route: &mut ResolvedRoute,
     body: &mut Map<String, Value>,
     pool_model: Option<&Value>,
+    codex: bool,
 ) -> Result<(), RequestPreparationError> {
     if route.dialect == Dialect::CodexNative {
         return Ok(());
@@ -251,9 +265,6 @@ fn prepare_external_request(
         "_emp_preserve_reasoning_state".to_owned(),
         Value::Bool(false),
     );
-    route.model = OpaqueJson::new(request_model)
-        .map_err(|_| RequestPreparationError::ModelSnapshotTooLarge)?;
-
     let mut reasoning = match body.remove("reasoning") {
         Some(Value::Object(reasoning)) => reasoning,
         _ => Map::new(),
@@ -262,7 +273,11 @@ fn prepare_external_request(
         && let Some(effort) = emp_context::take_effort_updates(input)
     {
         reasoning.insert("effort".into(), effort);
+    } else if codex && reasoning.contains_key("effort") {
+        request_model.insert("_emp_codex_effort".into(), Value::Bool(true));
     }
+    route.model = OpaqueJson::new(request_model)
+        .map_err(|_| RequestPreparationError::ModelSnapshotTooLarge)?;
     if !responses_capable || !supported || policy == SummaryPolicy::Hide {
         reasoning.remove("summary");
     } else if policy == SummaryPolicy::Show {

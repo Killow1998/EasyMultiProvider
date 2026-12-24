@@ -32,11 +32,11 @@ impl UsageLedger {
         let mut selected = filter.clone();
         selected.session = None;
         let (selection, args) = series::selection(&selected, false)?;
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        let connection = self.connect()?;
+        let connection = self.reader()?;
         let connection = read_cache::QueryConnection::new(&connection, cancelled)?;
+        let snapshot = connection.unchecked_transaction()?;
         let ids = rows(
-            &connection,
+            &snapshot,
             &format!(
                 "SELECT DISTINCT e.session_id FROM {RESOLVED_USAGE} u
                 JOIN usage_sessions e ON e.event_id=u.id WHERE {selection}"
@@ -60,7 +60,7 @@ impl UsageLedger {
             }
             visited.extend(pending.iter().cloned());
             let evidence = rows(
-                &connection,
+                &snapshot,
                 "SELECT DISTINCT session_id,model_id,
                  json_extract(facts,'$.parent_thread_id') AS parent,
                  json_extract(facts,'$.session_kind') AS kind
@@ -83,6 +83,7 @@ impl UsageLedger {
                 );
             }
         }
+        snapshot.commit()?;
         Ok(scope)
     }
 }
