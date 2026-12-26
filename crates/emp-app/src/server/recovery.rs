@@ -16,7 +16,6 @@ use crate::startup_recovery::{issue, reset};
 use axum::{Extension, extract::State};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use std::{net::TcpListener, sync::Arc};
 
 const PAGE: &[u8] = include_bytes!("../../web/recovery.html");
@@ -30,12 +29,7 @@ pub(crate) fn run(
     external_key: bool,
 ) -> Result<bool, AppError> {
     let root = config.parent().unwrap_or(Path::new("."));
-    let _owner = emp_state::IntegrationFileLock::acquire(
-        &root.join("state/service.lock"),
-        Duration::ZERO,
-        Duration::from_millis(20),
-    )
-    .map_err(|_| AppError::ServiceOwned)?;
+    let _owner = emp_storage::diagnostics::ServiceOwner::acquire(&root.join("state"))?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let token = crate::util::random_hex(32)?;

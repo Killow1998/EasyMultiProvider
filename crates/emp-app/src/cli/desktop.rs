@@ -93,8 +93,16 @@ fn system_directory_from_root(root: Option<std::ffi::OsString>) -> std::path::Pa
     root.join("System32")
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn reopen_healthy(port: u16) -> bool {
+pub(crate) fn reopen_healthy(config: &std::path::Path, port: u16) -> bool {
+    use crate::lifecycle::instance::{CHALLENGE, PROOF, proof};
+    let config = emp_state::config::resolve_user_path(config);
+    let Some(expected) = (|| {
+        let challenge = crate::util::random_hex(16).ok()?;
+        let key = emp_state::gateway_key::read(&config.parent()?.join("state/gateway-key")).ok()?;
+        Some((proof(&config, &key, &challenge)?, challenge))
+    })() else {
+        return false;
+    };
     use crate::http::response::HEALTH_JSON_BYTES;
     use emp_transport::{HttpClient, HttpClientPolicy, HttpMethod, ProxyPolicy, TimeoutPolicy};
     let url = format!("http://127.0.0.1:{port}/");
@@ -113,22 +121,27 @@ pub(super) fn reopen_healthy(port: u16) -> bool {
             .open(
                 HttpMethod::Get,
                 &format!("{url}healthz"),
-                Default::default(),
+                [(CHALLENGE.to_owned(), expected.1)].into(),
                 None,
                 false,
             )
             .await?;
         Ok::<_, emp_transport::HttpTransportError>(
             response.status() == 200
+                && response.header(PROOF) == Some(expected.0.as_str())
                 && response.read_limited(HEALTH_JSON_BYTES.len()).await? == HEALTH_JSON_BYTES,
         )
     };
-    matches!(
+    let healthy = matches!(
         runtime.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(2), check).await
         }),
         Ok(Ok(true))
-    ) && open_browser(&url)
+    );
+    if healthy && !open_browser(&url) {
+        println!("EMP is already running. Open in browser: {url}");
+    }
+    healthy
 }
 
 pub(crate) fn open_browser(url: &str) -> bool {
@@ -257,6 +270,7 @@ pub(crate) fn detach_service() -> std::io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args(["serve", "--open-browser"])
+        .env("EMP_DESKTOP_LAUNCHER_PID", std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

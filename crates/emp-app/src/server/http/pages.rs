@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 enum PageRead {
     Index,
-    Health,
+    Health(Option<String>),
     Icon { source: bool },
     Guide(String),
     Asset(HttpReply),
@@ -36,7 +36,11 @@ impl PageRead {
         let path = request.raw_path();
         let page = match path {
             "/" | "/index.html" => Self::Index,
-            "/healthz" => Self::Health,
+            "/healthz" => Self::Health(
+                request
+                    .header(crate::lifecycle::instance::CHALLENGE)
+                    .map(str::to_owned),
+            ),
             _ if request.method != RequestMethod::Get => return None,
             "/assets/app-icon.png" => Self::Icon { source: false },
             "/assets/app-icon-source.png" => Self::Icon { source: true },
@@ -51,7 +55,20 @@ impl PageRead {
     fn read(self, state: &ServerState) -> Result<HttpReply, EntryError> {
         Ok(match self {
             Self::Index => web::ui_reply(),
-            Self::Health => HttpReply::new(200, HEALTH_JSON_BYTES),
+            Self::Health(challenge) => {
+                let reply = HttpReply::new(200, HEALTH_JSON_BYTES);
+                let proof = challenge.and_then(|challenge| {
+                    crate::lifecycle::instance::proof(
+                        &state.backend.configuration.config_path,
+                        &state.backend.gateway_key,
+                        &challenge,
+                    )
+                });
+                match proof {
+                    Some(proof) => reply.with_header(crate::lifecycle::instance::PROOF, proof),
+                    None => reply,
+                }
+            }
             Self::Icon { source } => {
                 let icon = state.backend.app_icon.snapshot();
                 let png = if source { &icon.source_png } else { &icon.png };
@@ -96,7 +113,7 @@ async fn read(
     state
         .lifecycle
         .test_hooks
-        .health_handler(matches!(page, PageRead::Health))
+        .health_handler(matches!(page, PageRead::Health(_)))
         .await;
     run_blocking(move || page.read(&state))
         .await
