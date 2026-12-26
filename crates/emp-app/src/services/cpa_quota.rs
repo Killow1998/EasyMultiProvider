@@ -1,14 +1,16 @@
-use crate::app::ServerState;
+use crate::{
+    app::ServerState,
+    services::{
+        feedback::{Cause, ServiceRead},
+        quota::QUOTA_QUERY_TIMEOUT,
+    },
+};
 use emp_state::provider_api_key;
-use emp_transport::{HttpClient, HttpMethod};
+use emp_transport::{HttpClient, HttpMethod, HttpTransportErrorKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::Mutex, time::Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
@@ -25,12 +27,26 @@ struct Window {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum RetryAt {
+    Text(String),
+    UnixSeconds(i64),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 struct Account {
     id: String,
     enabled: bool,
     stale: bool,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_auth_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_at: Option<RetryAt>,
     windows: BTreeMap<String, Window>,
 }
 
@@ -40,6 +56,43 @@ struct Reply {
     provider: String,
     checked_at: Option<String>,
     accounts: Vec<Account>,
+}
+
+struct QueryError {
+    code: &'static str,
+    cause: Option<Cause>,
+    status: Option<u16>,
+}
+
+impl QueryError {
+    fn invalid_response(status: Option<u16>) -> Self {
+        Self {
+            code: "cpa_quota_invalid_response",
+            cause: Some(Cause::Unexpected),
+            status,
+        }
+    }
+
+    fn transport(kind: HttpTransportErrorKind, status: Option<u16>) -> Self {
+        let code = match kind {
+            HttpTransportErrorKind::ConnectTimeout | HttpTransportErrorKind::ReadTimeout => {
+                "cpa_quota_timeout"
+            }
+            _ => "cpa_quota_connection_failed",
+        };
+        let cause = match kind {
+            HttpTransportErrorKind::InvalidRequest
+            | HttpTransportErrorKind::ClientBuild
+            | HttpTransportErrorKind::ResponseTooLarge
+            | HttpTransportErrorKind::RedirectDisabled => Cause::Unexpected,
+            _ => Cause::Network,
+        };
+        Self {
+            code,
+            cause: Some(cause),
+            status,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -109,10 +162,11 @@ async fn query(
     base: &str,
     key: &str,
     family: &'static str,
-) -> Result<Quota, &'static str> {
+) -> Result<Quota, QueryError> {
     let base = base.trim_end_matches('/');
     let base = base.strip_suffix("/v1").unwrap_or(base);
-    let url = Url::parse(&format!("{base}/v1/quota")).map_err(|_| "cpa_quota_invalid_response")?;
+    let url =
+        Url::parse(&format!("{base}/v1/quota")).map_err(|_| QueryError::invalid_response(None))?;
     let response = client
         .open(
             HttpMethod::Get,
@@ -125,22 +179,30 @@ async fn query(
             false,
         )
         .await
-        .map_err(|_| "cpa_quota_connection_failed")?;
-    match response.status() {
-        200 => {}
-        401 | 403 => return Err("cpa_quota_access_denied"),
-        404 | 405 => return Err("cpa_quota_unsupported"),
-        429 => return Err("cpa_quota_rate_limited"),
-        _ => return Err("cpa_quota_unavailable"),
+        .map_err(|error| QueryError::transport(error.kind(), None))?;
+    let status = response.status();
+    if status != 200 {
+        let (code, cause) = match status {
+            401 | 403 => ("cpa_quota_access_denied", Some(Cause::SignInRequired)),
+            404 | 405 => ("cpa_quota_unsupported", None),
+            429 => ("cpa_quota_rate_limited", Some(Cause::QuotaExhausted)),
+            408 | 504 => ("cpa_quota_unavailable", Some(Cause::Network)),
+            _ => ("cpa_quota_unavailable", Some(Cause::Unexpected)),
+        };
+        return Err(QueryError {
+            code,
+            cause,
+            status: Some(status),
+        });
     }
+    let invalid_response = || QueryError::invalid_response(Some(status));
     let bytes = response
         .read_limited(2 * 1024 * 1024)
         .await
-        .map_err(|_| "cpa_quota_connection_failed")?;
-    let mut reply: Reply =
-        serde_json::from_slice(&bytes).map_err(|_| "cpa_quota_invalid_response")?;
+        .map_err(|error| QueryError::transport(error.kind(), Some(status)))?;
+    let mut reply: Reply = serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
     if reply.scope != "shared_pool" || reply.provider != family {
-        return Err("cpa_quota_invalid_response");
+        return Err(invalid_response());
     }
     for window in reply
         .accounts
@@ -151,7 +213,7 @@ async fn query(
             .remaining_percent
             .is_some_and(|value| !(0.0..=100.0).contains(&value))
         {
-            return Err("cpa_quota_invalid_response");
+            return Err(invalid_response());
         }
         window.reset_timestamp = window
             .resets_at
@@ -210,7 +272,14 @@ async fn query(
     })
 }
 
-pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Value> {
+pub(crate) fn refresh(
+    state: &ServerState,
+    id: &str,
+    force: bool,
+    request_id: Option<&str>,
+) -> Option<Value> {
+    let diagnostics = &state.backend.diagnostics;
+    let feedback_epoch = diagnostics.feedback.epoch();
     let started = Instant::now();
     let provider = state.backend.configuration.read().ok()?["providers"]
         .as_array()?
@@ -234,21 +303,30 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
         return Some(json!({"identity":identity,"observation":cached}));
     }
     let result = if key.is_empty() {
-        Err("cpa_quota_key_missing")
+        Err(QueryError {
+            code: "cpa_quota_key_missing",
+            cause: None,
+            status: None,
+        })
     } else {
         state.backend.transport.runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                query(
-                    &state.backend.transport.client,
-                    provider["base_url"].as_str().expect("provider URL"),
-                    &key,
-                    family,
-                ),
-            )
-            .await
-            .unwrap_or(Err("cpa_quota_timeout"))
-        })
+            let read = query(
+                &state.backend.transport.client,
+                provider["base_url"].as_str().expect("provider URL"),
+                &key,
+                family,
+            );
+            tokio::select! {
+                result = tokio::time::timeout(QUOTA_QUERY_TIMEOUT, read) => {
+                    Some(result.unwrap_or(Err(QueryError {
+                        code: "cpa_quota_timeout",
+                        cause: Some(Cause::Network),
+                        status: None,
+                    })))
+                }
+                () = state.wait_for_shutdown() => None,
+            }
+        })?
     };
     let writer = super::accounts::quota_refresh_lock(state, &format!("cpa:{identity}"))?;
     let _commit = writer.lock().ok()?;
@@ -262,17 +340,42 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
     let history_saved = result.as_ref().is_ok_and(|quota| {
         history::record(&state.backend.quota, &identity, quota, observed_at as i64).is_ok()
     });
+    let error = result.as_ref().err();
     let observation = Observation {
         started,
         observed_at,
         quota: result.as_ref().ok().cloned(),
-        error_code: result.err(),
+        error_code: error.map(|error| error.code),
     };
-    state.backend.diagnostics.journal.event(
-        "info",
+    diagnostics.journal.event(
+        if observation.error_code.is_some() {
+            "warning"
+        } else {
+            "info"
+        },
         "cpa_quota_refresh",
-        &json!({"provider_id":id,"error_code":observation.error_code,"history_saved":history_saved}),
+        &json!({"provider_id":id,"error_code":observation.error_code,
+            "http_status":error.and_then(|error| error.status),"history_saved":history_saved}),
     );
+    if let Some(epoch) = feedback_epoch {
+        let failure = error.and_then(|error| Some((error.cause?, error.status)));
+        if result.is_ok() || failure.is_some() {
+            let subject = diagnostics.journal.pseudonym(&identity);
+            let read = if family == "claude" {
+                ServiceRead::ClaudePoolQuota
+            } else {
+                ServiceRead::CodexPoolQuota
+            };
+            diagnostics.feedback.observe_service_read(
+                epoch,
+                request_id,
+                &subject,
+                read,
+                failure,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+    }
     cache
         .lock()
         .expect("CPA quota cache")
@@ -284,8 +387,8 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
     Some(json!({"identity":identity,"observation":observation}))
 }
 
-pub(crate) fn sample_due(state: &ServerState) {
-    let ids: Vec<String> = match state.backend.configuration.read() {
+pub(crate) fn sample_targets(state: &ServerState) -> Vec<String> {
+    match state.backend.configuration.read() {
         Ok(config) => config["providers"]
             .as_array()
             .expect("normalized providers")
@@ -293,17 +396,7 @@ pub(crate) fn sample_due(state: &ServerState) {
             .filter(|provider| provider["enabled"] != false && pool_provider(provider).is_some())
             .map(|provider| provider["id"].as_str().expect("provider ID").to_owned())
             .collect(),
-        Err(_) => return,
-    };
-    for id in ids {
-        if state
-            .lifecycle
-            .shutdown
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            break;
-        }
-        let _ = refresh(state, &id, false);
+        Err(_) => Vec::new(),
     }
 }
 

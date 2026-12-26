@@ -103,7 +103,14 @@ fn record_issue(state: &ServerState, outcome: &RequestOutcome) {
         let session = event["thread_id"]
             .as_str()
             .or_else(|| event["session_id"].as_str())?;
-        let key = json!([route.account_id.is_some(), object, &route.model_id, session]);
+        let key = json!([
+            route.account_id.is_some(),
+            object,
+            &route.model_id,
+            session,
+            event["caller_id"].as_str(),
+            event["turn_id"].as_str(),
+        ]);
         Some(diagnostics.journal.pseudonym(&key.to_string()))
     });
     diagnostics

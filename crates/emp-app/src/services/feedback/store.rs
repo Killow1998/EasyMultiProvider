@@ -1,6 +1,6 @@
 use super::{
     Error,
-    observation::{Finished, Issue, Outcome},
+    observation::{Continuation, Finished, Issue, Outcome},
     report::Draft,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,8 +12,22 @@ pub(super) const DAY: i64 = 86_400;
 const ISSUE_LIFETIME: i64 = 30 * DAY;
 const ISSUE_LIMIT: i64 = 10 * 1024 * 1024;
 const DELIVERY_LIFETIME: i64 = 7 * DAY;
-const RECENT_PROBLEMS: &str =
-    "SELECT issue FROM problems ORDER BY updated DESC, rowid DESC LIMIT 100";
+const ACCOUNT_SIGN_IN_NOTICE: &str = "(operation = 'quota_read'
+    AND json_extract(CAST(issue AS TEXT), '$.summary.cause') = 'sign_in_required'
+    AND COALESCE(json_extract(CAST(issue AS TEXT), '$.summary.status'), 0) != 403)";
+const DIAGNOSTIC: &str = "(json_extract(CAST(issue AS TEXT), '$.summary.outcome') IN
+    ('automatic_recovery', 'succeeded_later') OR (
+        json_extract(CAST(issue AS TEXT), '$.summary.cause') = 'network'
+        AND json_extract(CAST(issue AS TEXT), '$.summary.outcome') != 'partial'
+        AND COALESCE(json_extract(CAST(issue AS TEXT), '$.continuation_required'), 0) = 0
+    ))";
+
+fn recent_problems() -> String {
+    format!(
+        "SELECT issue FROM problems WHERE NOT {ACCOUNT_SIGN_IN_NOTICE} AND {DIAGNOSTIC} = ?1
+         ORDER BY updated DESC, rowid DESC LIMIT 100"
+    )
+}
 
 const SCHEMA: &str = "
 PRAGMA foreign_keys = ON;
@@ -169,12 +183,12 @@ impl Store {
         Ok(std::time::Duration::from_secs(expires as u64))
     }
 
-    pub fn problems(&self) -> Result<Vec<Issue>, Error> {
+    pub fn problems(&self, diagnostic: bool) -> Result<Vec<Issue>, Error> {
         let Some(db) = &self.database else {
             return Ok(Vec::new());
         };
-        db.prepare_cached(RECENT_PROBLEMS)?
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        db.prepare_cached(&recent_problems())?
+            .query_map([diagnostic], |row| row.get::<_, Vec<u8>>(0))?
             .map(|row| decode(&row?))
             .collect()
     }
@@ -184,9 +198,12 @@ impl Store {
             return Ok(false);
         };
         let query = format!(
-            "SELECT EXISTS(SELECT 1 FROM ({RECENT_PROBLEMS}) WHERE json_extract(CAST(issue AS TEXT), '$.unread') = 1)"
+            "SELECT EXISTS(SELECT 1 FROM ({}) WHERE json_extract(CAST(issue AS TEXT), '$.unread') = 1)",
+            recent_problems(),
         );
-        Ok(db.prepare_cached(&query)?.query_row([], |row| row.get(0))?)
+        Ok(db
+            .prepare_cached(&query)?
+            .query_row([false], |row| row.get(0))?)
     }
 
     pub fn issue(&self, id: Uuid) -> Result<Option<Issue>, Error> {
@@ -195,7 +212,7 @@ impl Store {
         };
         get_issue(
             db,
-            "SELECT issue FROM problems WHERE id = ?1",
+            &format!("SELECT issue FROM problems WHERE id = ?1 AND NOT {ACCOUNT_SIGN_IN_NOTICE}"),
             &id.to_string(),
         )
     }
@@ -206,7 +223,10 @@ impl Store {
         };
         get_issue(
             db,
-            "SELECT issue FROM problem_refs JOIN problems ON problems.id = problem_refs.problem WHERE reference = ?1",
+            &format!(
+                "SELECT issue FROM problem_refs JOIN problems ON problems.id = problem_refs.problem
+             WHERE reference = ?1 AND NOT {ACCOUNT_SIGN_IN_NOTICE}"
+            ),
             reference,
         )
     }
@@ -223,9 +243,67 @@ impl Store {
         Ok(issue)
     }
 
+    pub fn reconcile_continuations(
+        &mut self,
+        ledger: &emp_storage::usage::ledger::UsageLedger,
+    ) -> Result<(), Error> {
+        let db = self.db()?;
+        let candidates = db.prepare(
+            "SELECT issue, (SELECT json_group_array(reference) FROM problem_refs WHERE problem=id)
+             FROM problems WHERE operation='responses'
+               AND json_type(CAST(issue AS TEXT), '$.continuation_required') IS NULL"
+        )?.query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)))?
+            .map(|row| {
+                let (issue, refs) = row?;
+                Ok((decode::<Issue>(&issue)?, decode::<Vec<String>>(refs.as_bytes())?))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let references: Vec<_> = candidates
+            .iter()
+            .flat_map(|(_, refs)| refs.iter().cloned())
+            .collect();
+        let recoveries = ledger
+            .continuation_recoveries(&references)
+            .map_err(|_| Error::Storage)?;
+        let tx = db.transaction()?;
+        for (mut issue, references) in candidates {
+            let has_continuation = references.iter().any(|id| recoveries.contains_key(id));
+            let fully_recovered = !references.is_empty()
+                && references.len() == issue.summary.occurrences as usize
+                && references
+                    .iter()
+                    .all(|id| recoveries.get(id) == Some(&true));
+            if fully_recovered {
+                let updated_at = issue.updated_at;
+                recover(&tx, issue, updated_at, true)?;
+            } else if has_continuation {
+                issue.continuation_required = true;
+                issue.summary.outcome = Outcome::Failed;
+                tx.execute(
+                    "UPDATE problems SET issue = ?1, open = 1, group_key = NULL WHERE id = ?2",
+                    params![encode(&issue)?, issue.id.to_string()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn record(&mut self, result: Finished<'_>, now: i64) -> Result<(), Error> {
         let run = self.run.clone();
         let db = self.db()?;
+        if let Some(Continuation::Completed(reference)) = result.continuation
+            && let Some(issue) = get_issue(
+                db,
+                "SELECT issue FROM problem_refs JOIN problems ON problems.id = problem_refs.problem
+                 WHERE reference = ?1 AND operation = 'responses' AND open = 1",
+                reference,
+            )?
+            && issue.continuation_required
+            && issue.summary.occurrences == 1
+        {
+            recover(db, issue, now, true)?;
+        }
         let prior = match result.group {
             Some(group) => open_issue(db, &run, group, result.operation)?,
             None => None,
@@ -273,6 +351,7 @@ impl Store {
             updated_at: now,
             unread,
             summary,
+            continuation_required: matches!(result.continuation, Some(Continuation::Rejected)),
         };
         let id = id.to_string();
         tx.execute(
@@ -298,9 +377,10 @@ impl Store {
             [now - ISSUE_LIFETIME],
         )?;
         tx.execute(
-            "DELETE FROM problems WHERE id IN
+            &format!("DELETE FROM problems WHERE id IN
              (SELECT id FROM (SELECT id, sum(length(issue) + 1024)
-              OVER (ORDER BY updated DESC, rowid DESC) AS bytes FROM problems) WHERE bytes > ?1)",
+              OVER (ORDER BY {ACCOUNT_SIGN_IN_NOTICE}, {DIAGNOSTIC}, updated DESC, rowid DESC) AS bytes
+              FROM problems) WHERE bytes > ?1)"),
             [ISSUE_LIMIT],
         )?;
         tx.commit()?;

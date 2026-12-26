@@ -616,7 +616,7 @@ for line in sys.stdin:
     let reset_result: Value = serde_json::from_str(body).unwrap();
     assert_eq!(reset_result["outcome"], "reset");
     assert!(reset_result["refresh_error"].is_object());
-    let read_problem = || {
+    let read_problem = |list: &str| {
         let reply = post(
             &server,
             "/api/feedback",
@@ -633,7 +633,7 @@ for line in sys.stdin:
             assert!(!body.contains(private), "Feedback contained {private}");
         }
         let value: Value = serde_json::from_str(body).unwrap();
-        value["problems"]
+        value[list]
             .as_array()
             .unwrap()
             .iter()
@@ -641,7 +641,7 @@ for line in sys.stdin:
             .cloned()
             .expect("partial feedback problem")
     };
-    let partial = read_problem();
+    let partial = read_problem("problems");
     assert_eq!(partial["summary"]["outcome"], "partial");
     assert_eq!(partial["summary"]["stage"], "refresh_after_reset");
     assert_eq!(partial["summary"]["stages"][0]["name"], "consume_reset");
@@ -649,7 +649,7 @@ for line in sys.stdin:
     assert_eq!(partial["summary"]["stages"][1]["failed"], true);
     let refreshed = post(&server, "/api/accounts/%40native/quota", b"{}", &[&session]);
     assert!(refreshed.starts_with("HTTP/1.1 200 OK"), "{refreshed}");
-    let recovered = read_problem();
+    let recovered = read_problem("diagnostics");
     assert_eq!(recovered["summary"]["outcome"], "succeeded_later");
     assert_eq!(recovered["unread"], false);
     assert_eq!(

@@ -148,6 +148,12 @@ impl Summary {
         self.cause == Cause::Unexpected
             && matches!(self.outcome, Outcome::Failed | Outcome::Partial)
     }
+
+    pub(super) fn account_sign_in_notice(&self) -> bool {
+        self.operation == "quota_read"
+            && self.cause == Cause::SignInRequired
+            && self.status != Some(403)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -157,6 +163,14 @@ pub(super) struct Issue {
     pub updated_at: i64,
     pub unread: bool,
     pub summary: Summary,
+    #[serde(default)]
+    pub continuation_required: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Continuation<'a> {
+    Rejected,
+    Completed(&'a str),
 }
 
 pub(super) struct Finished<'a> {
@@ -165,7 +179,14 @@ pub(super) struct Finished<'a> {
     pub operation: &'a str,
     pub summary: Option<Summary>,
     pub heals: Option<&'a str>,
+    pub continuation: Option<Continuation<'a>>,
     pub automatic: bool,
+}
+
+pub(crate) enum ServiceRead {
+    ClaudePoolQuota,
+    CodexPoolQuota,
+    ProviderBalance,
 }
 
 impl Feedback {
@@ -242,34 +263,46 @@ impl Feedback {
                 operation,
                 summary,
                 heals: (operation == "quota_read").then_some("quota_reset"),
+                continuation: None,
                 automatic,
             },
         );
     }
 
-    pub(crate) fn observe_balance(
+    pub(crate) fn observe_service_read(
         &self,
         epoch: u64,
         reference: Option<&str>,
         subject: &str,
-        cause: Option<Cause>,
+        read: ServiceRead,
+        failure: Option<(Cause, Option<u16>)>,
         duration_ms: u64,
     ) {
+        let (operation, stage, automatic) = match read {
+            ServiceRead::ClaudePoolQuota => {
+                ("claude_pool_quota", "refresh_quota", reference.is_none())
+            }
+            ServiceRead::CodexPoolQuota => {
+                ("codex_pool_quota", "refresh_quota", reference.is_none())
+            }
+            ServiceRead::ProviderBalance => ("provider_balance", "read_balance", false),
+        };
         self.record(
             epoch,
             Finished {
                 group: Some(subject),
                 reference,
-                operation: "provider_balance",
+                operation,
                 heals: None,
-                automatic: false,
-                summary: cause.map(|cause| {
+                continuation: None,
+                automatic,
+                summary: failure.map(|(cause, status)| {
                     Summary::new(
-                        "provider_balance",
-                        "read_balance",
+                        operation,
+                        stage,
                         Outcome::Failed,
                         cause,
-                        None,
+                        status,
                         duration_ms,
                         Vec::new(),
                     )
@@ -295,6 +328,13 @@ impl Feedback {
             .and_then(|value| u16::try_from(value).ok())
             .filter(|status| (100..600).contains(status));
         let succeeded = event["success"] == true;
+        let continuation = match (operation, emp_storage::usage::call_state(event)) {
+            ("responses", "recovery_required") => Some(Continuation::Rejected),
+            ("responses", "completed") => event["continuation_recovery_from"]
+                .as_str()
+                .map(Continuation::Completed),
+            _ => None,
+        };
         let class = &event["error_class"];
         let cause = if event["failure_reason"] == "upstream_disconnected"
             || (event["error_code"] == "websocket_connection_failed" && status == Some(502))
@@ -331,10 +371,15 @@ impl Feedback {
         self.record(
             epoch,
             Finished {
-                group,
+                group: if matches!(continuation, Some(Continuation::Rejected)) {
+                    None
+                } else {
+                    group
+                },
                 reference: event["request_id"].as_str(),
                 operation,
                 heals: None,
+                continuation,
                 automatic: false,
                 summary: result.map(|(outcome, cause, status)| {
                     Summary::new(
@@ -475,12 +520,13 @@ mod tests {
                         Vec::new(),
                     )),
                     heals: None,
+                    continuation: None,
                     automatic: false,
                 },
                 now,
             )?;
         }
-        let listed = store.problems()?;
+        let listed = store.problems(false)?;
         assert_eq!(listed.len(), 100);
         assert!(store.unread()?);
         store.view(listed[0].id)?;

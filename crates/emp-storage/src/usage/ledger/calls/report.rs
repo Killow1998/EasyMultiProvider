@@ -205,6 +205,7 @@ fn call_page(
         include_str!("report_page.sql"),
         predicate = predicate,
         details = crate::usage::call_outcome::REPORT_CALLS,
+        recovery = recovery_sql("source"),
     ))?;
     statement
         .query_map(params_from_iter(args.iter().chain(&paging)), |row| {

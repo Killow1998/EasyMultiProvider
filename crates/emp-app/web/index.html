@@ -340,7 +340,7 @@ const usageReport = createUsageReport({api, $, tr, esc, getState:() => state, ge
 const {open:openUsage} = usageReport;
 const appIcon=createAppIcon({getState:()=>state,api,openModal,$,esc,tr,notice,presets:officialProviders});
 const providerBalances = createProviderBalances({getState:()=>state,api,esc,tr,notice,render:()=>renderServices()});
-const cpaQuotas = createCpaQuotas({getState:()=>state,api,esc,tr,notice,render:()=>renderServices(),meters:(...args)=>presentationQuotaMeters(...args),resetText:resetCountdownText,quotaDisplay});
+const cpaQuotas = createCpaQuotas({getState:()=>state,api,esc,tr,notice,render:()=>renderServices(),meters:(...args)=>presentationQuotaMeters(...args),resetText:resetCountdownText,timestampMillis:resetTimestampMillis,quotaDisplay});
 const services = createServiceList({
   getState:() => state, $, esc, tr, presets:officialProviders, icon:serviceIconHtml,
   activity:activityIndicatorHtml, serviceIcon:(...args)=>serviceActivityIcon(...args), updateServiceErrors:()=>{presentationUpdateServiceRequestErrors();presentationUpdateServiceErrorLabels();}, accountSummary:accountSummaryHtml, quotaMeters:(...args)=>presentationQuotaMeters(...args),

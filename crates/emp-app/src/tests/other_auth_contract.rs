@@ -33,7 +33,7 @@ impl QuotaFixture {
         std::fs::write(
             &script,
             r#"#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, socket, sys
 root = pathlib.Path(__file__).parent
 home = pathlib.Path(os.environ['CODEX_HOME'])
 mode = (root / 'mode').read_text()
@@ -48,6 +48,16 @@ for line in sys.stdin:
         auth = json.loads((home / 'auth.json').read_text())
         with (root / 'calls').open('a') as log:
             log.write(json.dumps({'auth':auth, 'refresh':refresh}) + '\n')
+        if mode == 'native-race' and auth['tokens']['access_token'] == 'native-racing':
+            with socket.create_connection(('127.0.0.1', int((root / 'race-port').read_text())), timeout=5) as gate:
+                gate.sendall(b'R')
+                assert gate.recv(1) == b'W'
+            print(json.dumps({'id':request['id'], 'error':{'message':'fixture failed: 401 Unauthorized; content-type=application/json'}}), flush=True)
+            continue
+        if mode in ('rate-limited', 'network'):
+            message = 'fixture failed: 429 Too Many Requests; content-type=application/json' if mode == 'rate-limited' else 'workspace routing discovery timed out'
+            print(json.dumps({'id':request['id'], 'error':{'message':message}}), flush=True)
+            continue
         if mode == 'routing':
             print(json.dumps({'id':request['id'], 'error':{'message':'workspace routing discovery failed'}}), flush=True)
             continue
@@ -311,4 +321,121 @@ fn credential_reimports_follow_the_current_source() {
     import_emp_login_account_state(&fixture.server.state, &body).unwrap();
     assert!(account_allows_refresh(&fixture.server.state, "demo"));
     fixture.server.shutdown().unwrap();
+}
+
+#[test]
+fn quota_sampler_pauses_expired_credentials_but_can_be_retried() {
+    let fixture = QuotaFixture::start(None);
+    let state = &fixture.server.state;
+    let native_path = &state.backend.codex.auth_path;
+    std::fs::create_dir_all(native_path.parent().unwrap()).unwrap();
+    let native_auth =
+        |token| json!({"tokens":{"access_token":token,"account_id":"native-fixture"}});
+    std::fs::write(native_path, native_auth("native-original").to_string()).unwrap();
+    let sample = |sampled, failed, calls| {
+        assert_eq!(
+            sample_quotas_once(state),
+            QuotaSampleCounts { sampled, failed }
+        );
+        assert_eq!(fixture.calls().len(), calls);
+    };
+
+    fixture.mode("expired");
+    sample(0, 2, 2);
+    sample(0, 0, 2);
+    let session = session_header(&fixture.server);
+    fixture.mode("success");
+    let manual = post(
+        &fixture.server,
+        "/api/accounts/demo/quota",
+        b"{}",
+        &[&session],
+    );
+    assert!(manual.starts_with("HTTP/1.1 200"), "{manual}");
+    sample(1, 0, 4);
+
+    std::fs::write(native_path, native_auth("native-replaced").to_string()).unwrap();
+    fixture.mode("network");
+    sample(0, 2, 6);
+    fixture.mode("rate-limited");
+    sample(0, 2, 8);
+    fixture.mode("success");
+    sample(2, 0, 10);
+
+    fixture.mode("expired");
+    sample(0, 2, 12);
+    sample(0, 0, 12);
+    let original = state
+        .backend
+        .configuration
+        .vault
+        .read_encrypted_json(&fixture.auth_path)
+        .unwrap();
+    let same_credential = json!({"id":"demo","name":"Demo","prefix":"demo","auth_json":original});
+    let imported = post(
+        &fixture.server,
+        "/api/accounts/import",
+        same_credential.to_string().as_bytes(),
+        &[&session],
+    );
+    assert!(imported.starts_with("HTTP/1.1 200"), "{imported}");
+    fixture.mode("success");
+    sample(1, 0, 13);
+    assert_eq!(fixture.account()["credential_status"], "valid");
+
+    fixture.mode("native-race");
+    std::fs::write(native_path, native_auth("native-racing").to_string()).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(
+        fixture.engine.path().join("race-port"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let worker = Observation::spawn({
+        let state = std::sync::Arc::clone(state);
+        move |probe| {
+            probe.observe(|_| sample_quotas_once(&state));
+        }
+    });
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(10)));
+    let in_flight = worker.begin(deadline, "prior native credential returns 401");
+    let connection = accept_before(&listener, &deadline);
+    let mut connection = deadline.io(&connection);
+    let mut ready = [0];
+    connection.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"R");
+    std::fs::write(native_path, native_auth("native-after-race").to_string()).unwrap();
+    connection.write_all(b"W").unwrap();
+    assert_eq!(
+        in_flight.wait().unwrap(),
+        QuotaSampleCounts {
+            sampled: 1,
+            failed: 1
+        }
+    );
+    sample(2, 0, 17);
+    fixture.server.shutdown().unwrap();
+
+    let rotating = QuotaFixture::start(Some("emp_login"));
+    rotating.mode("expired");
+    assert_eq!(sample_quotas_once(&rotating.server.state).failed, 1);
+    assert_eq!(rotating.calls().len(), 2);
+    assert_eq!(
+        rotating
+            .server
+            .state
+            .backend
+            .configuration
+            .vault
+            .read_encrypted_json(&rotating.auth_path)
+            .unwrap()["tokens"]["access_token"],
+        "rotated-access"
+    );
+    assert_eq!(
+        sample_quotas_once(&rotating.server.state),
+        QuotaSampleCounts::default()
+    );
+    assert_eq!(rotating.calls().len(), 2);
+    rotating.server.shutdown().unwrap();
 }

@@ -1,4 +1,4 @@
-function createCpaQuotas({getState,api,esc,tr,notice,render,meters,resetText,quotaDisplay}) {
+function createCpaQuotas({getState,api,esc,tr,notice,render,meters,resetText,timestampMillis,quotaDisplay}) {
   const busy=new Set(),record=id=>getState()?.provider_quotas?.[id];
   let timer=null;
   function markup(id, {showUnsupported = false} = {}) {
@@ -16,10 +16,31 @@ function createCpaQuotas({getState,api,esc,tr,notice,render,meters,resetText,quo
       const window=account.windows[name];
       if(!window || window.remaining_percent===null)return tr('services.cpa_quota_unknown');
       const value=quotaDisplay.value(window.remaining_percent)+'%';
-      return value+(resetText(window.resets_at)?' · '+resetText(window.resets_at):'')+(account.stale?' · '+tr('services.cpa_quota_stale'):'');
+      const countdown=account.stale ? '' : resetText(window.resets_at);
+      return countdown ? value+' · '+countdown : value;
     };
     const template='cpa-quota-'+encodeURIComponent(id);
-    const rows=accounts.map(account=>`<tr><td><code>${esc(account.id)}</code></td>${names.map(name=>`<td>${esc(cell(account,name))}</td>`).join('')}</tr>`).join('');
+    const dateText=value=>{
+      const time=timestampMillis(value);
+      return time===null ? '' : new Date(time).toLocaleString();
+    };
+    const details=account=>{
+      const notes=[];
+      if(account.quota_auth_status==='reauthorize')notes.push(tr('services.cpa_quota_reauthorize'));
+      if(['upstream_http_429','quota_backoff'].includes(account.reason)){
+        const retry=dateText(account.retry_at);
+        notes.push(retry ? tr('services.cpa_quota_retry_at',{time:retry}) : tr('services.cpa_quota_account_limited'));
+      }
+      if(account.stale){
+        const lastRead=dateText(account.as_of);
+        notes.push(lastRead ? tr('services.cpa_quota_last_read',{time:lastRead}) : tr('services.cpa_quota_stale'));
+      }
+      return notes.map(note=>`<small class="muted">${esc(note)}</small>`).join('<br>');
+    };
+    const rows=accounts.map(account=>{
+      const status=details(account);
+      return `<tr><td><code>${esc(account.id)}</code>${status?'<br>'+status:''}</td>${names.map(name=>`<td>${esc(cell(account,name))}</td>`).join('')}</tr>`;
+    }).join('');
     const headings=names.map(name=>`<th>${esc(name.replace(/^five_hour/,'5h').replace(/^seven_day/,'7d').replaceAll('_',' '))}</th>`).join('');
     return `<div class="service-quota" tabindex="0" data-shadow-help="" data-shadow-help-template="${esc(template)}" aria-label="${esc(tr('services.cpa_quota_accounts'))}">${meters({quota,quota_pending:true},busy.has(id))}<template id="${esc(template)}"><table><thead><tr><th>${tr('services.account')}</th>${headings}</tr></thead><tbody>${rows || `<tr><td colspan="${names.length+1}">${tr('services.cpa_quota_unknown')}</td></tr>`}</tbody></table>${quota?.checked_at?`<p class="muted">${tr('services.updated')}${esc(new Date(quota.checked_at).toLocaleString())}</p>`:''}</template></div>`;
   }

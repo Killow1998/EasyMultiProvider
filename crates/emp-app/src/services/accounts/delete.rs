@@ -165,6 +165,7 @@ pub(crate) fn delete_account_state(
             receipt.check("account_and_configuration_committed", Some(true));
             for (id, path) in ids.iter().zip(&expected) {
                 state.backend.accounts.forget_pending_rotation(path);
+                state.backend.quota.credentials_changed(id);
                 let _ = after_commit(state, CommittedChange::AccountSource(id));
             }
             drop(config);

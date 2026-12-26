@@ -2,10 +2,18 @@
 
 use super::{QuotaSampleCounts, QuotaState};
 use crate::app::ServerState;
-use crate::services::accounts::{duplicate_accounts, flush_pending_rotations, regular_file};
+use crate::services::{
+    accounts::{
+        AccountCredentials, account_allows_refresh, duplicate_accounts, flush_pending_rotations,
+        regular_file,
+    },
+    cpa_quota,
+};
+use emp_codex::quota::{QuotaError, read_native_quota_auth};
 use serde_json::Value;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(not(test))]
@@ -14,7 +22,64 @@ const QUOTA_SAMPLE_INTERVAL: Duration = Duration::from_secs(44);
 #[cfg(test)]
 const QUOTA_SAMPLE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+pub(super) fn credential_fingerprint(auth: &Value, allow_refresh: bool) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update([u8::from(allow_refresh)]);
+    serde_json::to_writer(&mut hash, auth).expect("JSON credential fingerprint");
+    hash.finalize().into()
+}
+
+pub(super) fn paused(state: &ServerState, account: &str) -> bool {
+    let Some(previous) = state
+        .backend
+        .quota
+        .invalid_credentials
+        .lock()
+        .unwrap()
+        .get(account)
+        .copied()
+    else {
+        return false;
+    };
+    let (current, allow_refresh) = if account == "@native" {
+        (
+            read_native_quota_auth(&state.backend.codex.auth_path),
+            false,
+        )
+    } else {
+        (
+            AccountCredentials::for_account(state, account)
+                .and_then(|credentials| credentials.read()),
+            account_allows_refresh(state, account),
+        )
+    };
+    current.is_ok_and(|auth| credential_fingerprint(&auth, allow_refresh) == previous)
+}
+
 impl QuotaState {
+    pub(crate) fn credentials_changed(&self, account: &str) {
+        self.invalid_credentials.lock().unwrap().remove(account);
+    }
+
+    pub(super) fn observe_credential(
+        &self,
+        account: &str,
+        result: &Result<Value, QuotaError>,
+        fingerprint: impl FnOnce() -> [u8; 32],
+    ) {
+        if result
+            .as_ref()
+            .is_err_and(|error| error.code() == "quota_auth_required")
+        {
+            self.invalid_credentials
+                .lock()
+                .unwrap()
+                .insert(account.to_owned(), fingerprint());
+        } else {
+            self.credentials_changed(account);
+        }
+    }
+
     pub(crate) fn wake_sampler(&self) {
         if let Ok(_wait) = self.sampler_wait.lock() {
             self.sampler_condition.notify_all();
@@ -56,7 +121,6 @@ pub(crate) fn run(state: &Arc<ServerState>) {
         deadline = Instant::now() + QUOTA_SAMPLE_INTERVAL;
         if !shutdown.load(Ordering::Acquire) {
             super::sample_quotas_once(state);
-            crate::services::cpa_quota::sample_due(state);
             flush_pending_rotations(state);
         }
     }
@@ -109,26 +173,43 @@ fn quota_sample_targets(state: &ServerState) -> Vec<String> {
     targets
 }
 
-/// Each scoped worker owns its count; even a panicked worker keeps prior counts.
+enum SampleTarget<'a> {
+    Account(&'a str),
+    Pool(&'a str),
+}
+
 pub(crate) fn sample_quotas_once(state: &ServerState) -> QuotaSampleCounts {
-    let targets = quota_sample_targets(state);
-    let worker_count = 4.min(targets.len());
+    let accounts = quota_sample_targets(state);
+    let pools = cpa_quota::sample_targets(state);
+    let worker_count = 4.min(accounts.len() + pools.len());
+    let targets = Mutex::new(
+        accounts
+            .iter()
+            .map(|id| SampleTarget::Account(id))
+            .chain(pools.iter().map(|id| SampleTarget::Pool(id))),
+    );
     let mut counts = vec![QuotaSampleCounts::default(); worker_count];
     std::thread::scope(|scope| {
         let mut workers = Vec::with_capacity(worker_count);
-        for (offset, count) in counts.iter_mut().enumerate() {
+        for count in &mut counts {
             let targets = &targets;
             if let Ok(worker) = std::thread::Builder::new()
                 .name("emp-quota-refresh".to_owned())
                 .spawn_scoped(scope, move || {
-                    for account_id in targets.iter().skip(offset).step_by(worker_count) {
-                        if state.lifecycle.shutdown.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if super::refresh_account_serialized(state, account_id).is_ok() {
-                            count.sampled += 1;
-                        } else {
-                            count.failed += 1;
+                    while !state.lifecycle.shutdown.load(Ordering::Acquire) {
+                        let target = targets.lock().unwrap().next();
+                        match target {
+                            Some(SampleTarget::Account(account)) => {
+                                match super::refresh_account(state, account, true) {
+                                    Some(Ok(_)) => count.sampled += 1,
+                                    Some(Err(_)) => count.failed += 1,
+                                    None => {}
+                                }
+                            }
+                            Some(SampleTarget::Pool(pool)) => {
+                                let _ = cpa_quota::refresh(state, pool, false, None);
+                            }
+                            None => return,
                         }
                     }
                 })

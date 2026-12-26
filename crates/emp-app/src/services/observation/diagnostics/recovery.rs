@@ -18,6 +18,8 @@ pub(super) fn previous_rejection<'a>(
     }
     let prior = recent.iter().rev().find(|prior| {
         [
+            "route",
+            "caller_ref",
             "thread_ref",
             "session_ref",
             "turn_ref",
