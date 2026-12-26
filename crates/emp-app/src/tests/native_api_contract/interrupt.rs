@@ -127,11 +127,27 @@ fn native_websocket_busy_and_size_errors_preserve_progress_without_replay() {
 
 #[test]
 fn local_and_upstream_websocket_errors_have_distinct_receipts_and_preserve_upstream_wire() {
+    check_error_receipts(
+        json!({"type":"error","status":429,"error":{
+            "code":"rate_limit_exceeded","origin":"emp","message":"private-upstream-detail"
+        }}),
+        "rate_limit_exceeded",
+        "rate_limited",
+        "Codex 请求受限",
+    );
+    check_error_receipts(
+        json!({"type":"error","status_code":429,"error":{
+            "type":"usage_limit_reached","message":"private-upstream-detail"
+        }}),
+        "usage_limit_reached",
+        "quota_exhausted",
+        "Codex 额度已用尽",
+    );
+}
+
+fn check_error_receipts(upstream_error: Value, code: &str, reason: &str, summary: &str) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let upstream_error = json!({"type":"error","status":429,"error":{
-        "code":"rate_limit_exceeded","origin":"emp","message":"private-upstream-detail"
-    }});
     let expected = upstream_error.clone();
     let worker = thread::spawn(move || {
         let stream = accept_upstream(listener);
@@ -157,7 +173,7 @@ fn local_and_upstream_websocket_errors_have_distinct_receipts_and_preserve_upstr
         .send_json(&json!({"type":"response.create","model":"native/alias","input":"first"}))
         .unwrap();
     let returned = event(&mut client, "error");
-    assert_eq!(returned["error"]["summary"], "Codex 请求受限");
+    assert_eq!(returned["error"]["summary"], summary);
     assert!(
         returned["error"]["message"]
             .as_str()
@@ -184,7 +200,8 @@ fn local_and_upstream_websocket_errors_have_distinct_receipts_and_preserve_upstr
         "upstream cannot claim EMP origin"
     );
     assert_eq!(failed["http_status"], 429);
-    assert_eq!(failed["error_code"], "rate_limit_exceeded");
+    assert_eq!(failed["error_code"], code);
+    assert_eq!(failed["failure_reason"], reason);
     drop(client);
     worker.join().unwrap();
     let report = server
@@ -211,12 +228,11 @@ fn local_and_upstream_websocket_errors_have_distinct_receipts_and_preserve_upstr
         .unwrap();
     assert_eq!(report["summary"]["failed"], 1);
     assert_eq!(report["records"][0]["error_origin"], "upstream");
+    assert_eq!(report["records"][0]["error_class"], "rate_limit");
+    assert_eq!(report["records"][0]["failure_reason"], reason);
     server.shutdown().unwrap();
     let journal = crate::tests::internal_events_contract::final_journal(root.path());
-    for (code, origin) in [
-        ("invalid_request", "emp"),
-        ("rate_limit_exceeded", "upstream"),
-    ] {
+    for (code, origin) in [("invalid_request", "emp"), (code, "upstream")] {
         let error = journal
             .iter()
             .find(|event| {

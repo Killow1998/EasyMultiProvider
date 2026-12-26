@@ -18,7 +18,31 @@ function createCallOutcomes({esc,tr,number,time}) {
     return {label,value,hint,detailsHtml,failed:known ? summary.failed : summary.calls-summary.completed};
   }
   const errorSource = value => ({emp:'EMP',upstream:tr("reports.upstream_service"),transport:tr("reports.connection"),client:tr("reports.codex_client"),claude_cli:'Claude Code'})[value] || tr("reports.source_not_recorded");
-  const errorReason = code => ({upstream_error:tr("reports.response_transport_failed"),upstream_capacity:tr("reports.upstream_busy"),request_too_large:tr("reports.request_byte_size_limit"),quota_exceeded:tr("reports.quota_exhausted"),rate_limit_exceeded:tr("reports.rate_limited"),rate_limit_error:tr("reports.rate_limited"),authentication_error:tr("reports.authentication_failed"),output_budget_exhausted:tr("reports.output_budget_exhausted"),claude_cli_output_budget_exhausted:tr("reports.output_budget_exhausted"),output_limit:tr("reports.output_limit_reached"),timeout:tr("reports.request_timed_out"),stream_error:tr("reports.response_stream_failed"),unknown:tr("reports.reason_not_recorded")})[code] || code;
+  function errorReason(code) {
+    switch (code) {
+      case 'quota_exceeded':
+      case 'quota_exhausted':
+      case 'insufficient_quota':
+      case 'usage_limit_exceeded':
+      case 'usage_limit_reached':
+        return tr('reports.quota_exhausted');
+      case 'rate_limit_exceeded':
+      case 'rate_limit_error':
+        return tr('reports.rate_limited');
+      case 'output_budget_exhausted':
+      case 'claude_cli_output_budget_exhausted':
+        return tr('reports.output_budget_exhausted');
+      case 'upstream_error': return tr('reports.response_transport_failed');
+      case 'upstream_capacity': return tr('reports.upstream_busy');
+      case 'request_too_large': return tr('reports.request_byte_size_limit');
+      case 'authentication_error': return tr('reports.authentication_failed');
+      case 'output_limit': return tr('reports.output_limit_reached');
+      case 'timeout': return tr('reports.request_timed_out');
+      case 'stream_error': return tr('reports.response_stream_failed');
+      case 'unknown': return tr('reports.reason_not_recorded');
+      default: return code;
+    }
+  }
   function bindOutcomes(root, summary, report = {}) {
     const anchor = root.querySelector('[data-call-outcomes]');
     if (!anchor) return () => {};

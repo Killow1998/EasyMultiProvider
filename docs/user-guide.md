@@ -88,6 +88,8 @@ in the **Claude Code** section. Both routes require the installed Claude Code CL
   Anthropic API access, add the separate **Anthropic API** Provider.
   Services exposing the CPA observer's `/v1/quota` show 5h/7d remaining quota
   and the nearest reset. Hover over the quota to inspect individual accounts.
+  If the pool reports both expired authorization and a rate limit, the details
+  show both. Stale readings have no reset countdown and do not count toward the pool total.
   The trend button shows either the entire pool or one account, with separate
   5h/7d curves. EMP records observations approximately every five minutes and
   retains 15 days; recording continues while the Web UI is closed.
@@ -288,6 +290,8 @@ on each update. Usage history stays out of the migration package.
 Desktop launch opens an authenticated local WebUI and keeps an EMP icon in the
 system tray (the menu bar on macOS). Left-click or right-click it for the same
 three actions: **Open WebUI**, **Restore Native / Enable EMP**, and **Quit EMP**.
+Opening EMP again from the desktop with the same configuration opens the running
+service's WebUI instead of starting a second service.
 Closing the browser leaves EMP running. Restore Native keeps the tray available;
 Quit EMP waits for active requests, restores native settings, and exits.
 Open WebUI pages then close when the browser allows it; other pages show
@@ -383,7 +387,11 @@ to resume a turn that still needs encrypted agent messages.
 
 Feedback is off by default. Opt in when prompted or open **Settings → General → Participate in problem feedback**.
 EMP keeps local summaries of new problems for up to 30 days. It does not import older logs or send reports when you opt in.
-Network failures appear in the list without lighting up the feedback indicator.
+Open **Recent problems → Diagnostics** to review routine network failures and recovered
+continuations. Neither lights up the feedback indicator. Interrupted partial replies
+and unresolved continuations stay in **Recent problems**. If a subscription login
+expires, check the account page. Automatic quota checks pause until you update
+the credentials, but you can still refresh manually.
 
 1. Select **Report** next to an error or open **Recent problems** from the feedback icon.
    Use **Report the current page** even if there was no error.

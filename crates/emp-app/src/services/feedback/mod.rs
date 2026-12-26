@@ -6,8 +6,8 @@ mod store;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use delivery::Endpoint;
 use emp_transport::HttpClient;
-pub(crate) use observation::Cause;
 use observation::Finished;
+pub(crate) use observation::{Cause, ServiceRead};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -110,6 +110,16 @@ impl Feedback {
         store.prune(now())
     }
 
+    pub(crate) fn reconcile_continuations(
+        &self,
+        ledger: &emp_storage::usage::ledger::UsageLedger,
+    ) -> Result<(), Error> {
+        if let Some(store) = self.epoch().map(|_| self.participating()) {
+            store?.reconcile_continuations(ledger)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn epoch(&self) -> Option<u64> {
         let epoch = self.epoch.load(Ordering::Acquire);
         (epoch % 2 == 1).then_some(epoch)
@@ -129,7 +139,13 @@ impl Feedback {
     }
 
     fn record(&self, epoch: u64, result: Finished<'_>) {
-        if !self.is_current(epoch) || (result.summary.is_none() && result.group.is_none()) {
+        if !self.is_current(epoch)
+            || (result.summary.is_none() && result.group.is_none() && result.continuation.is_none())
+            || result
+                .summary
+                .as_ref()
+                .is_some_and(observation::Summary::account_sign_in_notice)
+        {
             return;
         }
         if let Ok(mut store) = self.lock()
@@ -240,7 +256,7 @@ impl Feedback {
             Command::Recent => {
                 let mut store = self.participating()?;
                 store.prune(now())?;
-                Ok(json!({"problems":store.problems()?}))
+                Ok(json!({"problems":store.problems(false)?, "diagnostics":store.problems(true)?}))
             }
             Command::View { issue } => {
                 let mut store = self.participating()?;

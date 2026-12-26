@@ -237,6 +237,13 @@ pub fn network_failure(
     }
 }
 
+pub fn is_quota_exhausted_code(code: &str) -> bool {
+    matches!(
+        code,
+        "usage_limit_reached" | "usage_limit_exceeded" | "insufficient_quota" | "quota_exhausted"
+    )
+}
+
 fn http_failure_reason(status: u16, detail: &str, code: Option<&str>) -> &'static str {
     let mut text = String::new();
     let mut separated = true;
@@ -262,6 +269,7 @@ fn http_failure_reason(status: u16, detail: &str, code: Option<&str>) -> &'stati
     match status {
         401 | 403 => "auth_rejected",
         402 => "payment_required",
+        429 if code.is_some_and(is_quota_exhausted_code) => "quota_exhausted",
         429 if contains_any(&["quota", "credit", "balance", "insufficient"]) => "quota_exhausted",
         429 if contains_any(&["capacity", "overloaded", "saturated"]) => "upstream_capacity",
         429 => "rate_limited",

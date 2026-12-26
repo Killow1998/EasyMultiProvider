@@ -196,7 +196,7 @@ impl CatalogWrite {
                     Err(ChangeError::Unavailable) => EntryError::internal().reply(),
                 }
             }
-            Self::Quota { id, force } => provider_quota::refresh(state, &id, force),
+            Self::Quota { id, force } => provider_quota::refresh(state, &id, force, request_id),
             Self::Balance { id, force } => {
                 match provider_balance::refresh(state, &id, force, request_id) {
                     Some(value) => JsonReply::ok_json(&value),

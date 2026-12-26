@@ -155,6 +155,8 @@ fn upgrading_call_receipts_indexes_recovery_without_changing_reports() {
             ),
             predicate = "started_at<20",
             details = "main.call_records",
+            recovery =
+                include_str!("../src/usage/ledger/calls/recovery.sql").replace("{prior}", "source"),
         ))
         .unwrap()
         .query_map([50, 0], |row| row.get::<_, String>(3))

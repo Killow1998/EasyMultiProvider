@@ -386,6 +386,60 @@ test('SYNC16c CPA quota and history stay separate when the same connection chang
   }
 });
 
+test('CPA quota preserves historical readings and independent authorization and rate-limit states', async ({ page, emp, upstream }, testInfo) => {
+  const id = 'claude-quota';
+  const path = '/api/providers/' + id + '/quota';
+  const asOf = new Date(Date.now() - 86_400_000).toISOString();
+  const retryAt = new Date(Date.now() + 300_000).toISOString();
+  const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+  const account = (id, remaining, stale, extra = {}) => ({
+    id, enabled:true, stale, status:'ok', ...extra,
+    windows:{five_hour:{remaining_percent:remaining,resets_at:resetsAt}},
+  });
+  const healthy = account('working',50,false);
+  const legacy = account('older-endpoint',70,true);
+  const reply = (...accounts) => ({provider:'claude',scope:'shared_pool',accounts});
+  const update = async value => {
+    upstream.poolQuota = value;
+    const before = upstream.requests.filter(request => request.path === '/v1/quota').length;
+    const result = await emp.json(path, {force:true});
+    expect(upstream.requests.filter(request => request.path === '/v1/quota')).toHaveLength(before + 1);
+    expect(result.observation.error_code).toBeNull();
+    return result.observation.quota;
+  };
+  const restricted = account('reauthorize-and-limited',10,true,{
+    quota_auth_status:'reauthorize', reason:'upstream_http_429', retry_at:retryAt, as_of:asOf,
+  });
+  upstream.poolQuota = reply(healthy,legacy,restricted);
+  await emp.login(page);
+  await page.goto('about:blank');
+  const config = await emp.config();
+  await emp.json('/api/config', {...config,providers:[{
+    id,name:'Claude quota fixture',base_url:upstream.url+'/v1',
+    execution_backend:'claude_cli',protocol:'anthropic_messages',auth_mode:'api_key',api_key:'synthetic-fixture',
+  }]});
+  const quota = await update(reply(healthy,legacy,restricted));
+  expect(quota.accounts).toEqual([healthy,legacy,restricted]);
+  expect(quota.rate_limits_by_limit_id.claude.primary.used_percent).toBe(50);
+
+  await page.goto(emp.baseURL);
+  await serviceCard(page,'Claude quota fixture').locator('.service-quota[data-shadow-help]').focus();
+  await expect(page.locator('#shadow_feedback')).toBeVisible();
+  await testInfo.attach('cpa-quota-auth-and-limit', {body:await page.screenshot(),contentType:'image/png'});
+
+  const afterAuth = account(restricted.id,10,true,{
+    quota_auth_status:'ok',reason:'quota_backoff',retry_at:retryAt,as_of:asOf,
+  });
+  const backingOff = await update(reply(healthy,legacy,afterAuth));
+  expect(backingOff.accounts[2]).toEqual(afterAuth);
+  expect(backingOff.rate_limits_by_limit_id.claude.primary.used_percent).toBe(50);
+
+  const fresh = account(restricted.id,90,false,{as_of:new Date().toISOString()});
+  const restored = await update(reply(healthy,legacy,fresh));
+  expect(restored.accounts[2]).toEqual(fresh);
+  expect(restored.rate_limits_by_limit_id.claude.primary.used_percent).toBe(30);
+});
+
 test('SYNC16c model editor keeps the official source and preserves a manual override on refresh', async ({ page, emp, upstream, responseGates }) => {
   upstream.models = ['gpt-5.6-sol'];
   await emp.login(page);

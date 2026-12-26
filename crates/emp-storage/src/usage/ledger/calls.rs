@@ -3,6 +3,10 @@ use super::*;
 mod report;
 pub use report::CallFilter;
 
+fn recovery_sql(prior: &str) -> String {
+    include_str!("calls/recovery.sql").replace("{prior}", prior)
+}
+
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS aggregate_bindings (caller TEXT NOT NULL, thread TEXT NOT NULL, model TEXT NOT NULL, owner TEXT NOT NULL, source TEXT, PRIMARY KEY(caller,thread,model));
@@ -383,5 +387,30 @@ impl UsageLedger {
             )?;
             Ok(())
         })
+    }
+}
+
+impl UsageLedger {
+    pub fn continuation_recoveries(
+        &self,
+        references: &[String],
+    ) -> Result<std::collections::HashMap<String, bool>> {
+        if references.is_empty() {
+            return Ok(Default::default());
+        }
+        use rusqlite::OptionalExtension;
+        let database = self.reader()?;
+        let mut lookup = database.connection.prepare(&format!(
+            "SELECT EXISTS({}) FROM call_records AS prior
+             WHERE prior.request_id=? AND prior.operation='responses' AND prior.state='recovery_required'",
+            recovery_sql("prior"),
+        ))?;
+        let mut result = std::collections::HashMap::new();
+        for reference in references {
+            if let Some(recovered) = lookup.query_row([reference], |row| row.get(0)).optional()? {
+                result.insert(reference.clone(), recovered);
+            }
+        }
+        Ok(result)
     }
 }

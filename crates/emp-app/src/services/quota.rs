@@ -20,7 +20,7 @@ use emp_codex::quota::QuotaControl;
 use emp_codex::quota::QuotaError;
 use emp_codex::quota::access_token_snapshot;
 use emp_codex::quota::consume_native_quota_reset;
-use emp_codex::quota::read_native_login_quota;
+use emp_codex::quota::read_native_quota_auth;
 use emp_codex::quota::run_quota_query;
 use emp_codex::quota::run_quota_query_persisting;
 use emp_codex::quota::run_quota_reset;
@@ -29,14 +29,18 @@ use emp_codex::quota_history::{QuotaHistoryError, QuotaHistoryStore};
 use emp_state::ConfigurationSnapshot;
 use emp_state::same_account_auth;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+pub(super) const QUOTA_QUERY_TIMEOUT: Duration = Duration::from_secs(45);
+
 pub(crate) struct QuotaState {
     native: Mutex<(u64, Option<Value>)>,
     history: QuotaHistoryStore,
+    invalid_credentials: Mutex<BTreeMap<String, [u8; 32]>>,
     sampler_wait: Mutex<()>,
     sampler_condition: Condvar,
 }
@@ -46,6 +50,7 @@ impl QuotaState {
         Self {
             native: Mutex::default(),
             history: QuotaHistoryStore::new(state_root.join("quota_history.sqlite3")),
+            invalid_credentials: Mutex::default(),
             sampler_wait: Mutex::new(()),
             sampler_condition: Condvar::new(),
         }
@@ -102,7 +107,7 @@ impl QuotaState {
 
 fn quota_control(state: &ServerState) -> QuotaControl<'_> {
     QuotaControl {
-        timeout: Duration::from_secs(45),
+        timeout: QUOTA_QUERY_TIMEOUT,
         deadline: None,
         cancelled: Some(&state.lifecycle.shutdown),
         account_cancelled: None,
@@ -416,25 +421,26 @@ fn refresh_imported_account(
     let query = |auth: &Value, refresh: bool| {
         let control = window.next_query()?;
         let binary = crate::services::runtime::helper_binary(state)?;
-        if !allow_refresh {
-            return run_quota_query(&access_token_snapshot(auth), &binary, control, false)
-                .map(|result| result.quota);
-        }
-        run_quota_query_persisting(auth, &binary, control, refresh, |refreshed| {
-            credentials.persist(refreshed)
-        })
+        let mut rotated = None;
+        let result = if allow_refresh {
+            run_quota_query_persisting(auth, &binary, control, refresh, |refreshed| {
+                credentials.persist(refreshed)?;
+                rotated = Some(sampler::credential_fingerprint(refreshed, allow_refresh));
+                Ok(())
+            })
+        } else {
+            run_quota_query(&access_token_snapshot(auth), &binary, control, false)
+                .map(|result| result.quota)
+        };
+        Ok::<_, QuotaError>((result, rotated))
     };
-    let auth = read_auth()?;
+    let mut auth = read_auth()?;
     window.next_query()?;
     if native_auth_document(&state.backend.codex.auth_path)
         .is_some_and(|native| same_account_auth(&auth, &native))
     {
         let control = window.next_query()?;
-        return match read_native_login_quota(
-            &state.backend.codex.auth_path,
-            &crate::services::runtime::helper_binary(state)?,
-            control,
-        ) {
+        return match query_native_quota(state, control) {
             Ok(quota) => {
                 let _ = save_native_quota(state, &quota);
                 save_account_quota_state(state, account_id, auth_file, "valid", Some(&quota))
@@ -448,32 +454,27 @@ fn refresh_imported_account(
             }
         };
     }
-    let quota = match query(&auth, false) {
-        Ok(quota) => quota,
-        Err(error) if !allow_refresh && error.code() == "quota_auth_required" => {
+    let (mut result, mut rotated) = query(&auth, false)?;
+    if allow_refresh
+        && result.as_ref().is_err_and(|error| {
+            error.code() == "quota_auth_required" || error.should_retry_imported_refresh()
+        })
+    {
+        state.lifecycle.test_hooks.quota_retry();
+        auth = read_auth()?;
+        (result, rotated) = query(&auth, true)?;
+    }
+    state
+        .backend
+        .quota
+        .observe_credential(account_id, &result, || {
+            rotated.unwrap_or_else(|| sampler::credential_fingerprint(&auth, allow_refresh))
+        });
+    let quota = result.inspect_err(|error| {
+        if error.code() == "quota_auth_required" {
             let _ = save_account_quota_state(state, account_id, auth_file, "invalid", None);
-            return Err(error);
         }
-        Err(error)
-            if allow_refresh
-                && (error.code() == "quota_auth_required"
-                    || error.should_retry_imported_refresh()) =>
-        {
-            state.lifecycle.test_hooks.quota_retry();
-            let refreshed = read_auth()?;
-            match query(&refreshed, true) {
-                Ok(quota) => quota,
-                Err(error) => {
-                    if error.code() == "quota_auth_required" {
-                        let _ =
-                            save_account_quota_state(state, account_id, auth_file, "invalid", None);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        Err(error) => return Err(error),
-    };
+    })?;
     save_account_quota_state(state, account_id, auth_file, "valid", Some(&quota))
         .inspect(|_| record_quota_snapshot(state, account_id, &quota))
 }
@@ -544,11 +545,7 @@ fn refresh_locked_account_inner(
     if account_id != "@native" {
         return refresh_imported_account(state, account_id, RefreshWindow::new(control));
     }
-    let quota = read_native_login_quota(
-        &state.backend.codex.auth_path,
-        &crate::services::runtime::helper_binary(state)?,
-        control,
-    )?;
+    let quota = query_native_quota(state, control)?;
     save_native_quota(state, &quota)?;
     let config = state
         .backend
@@ -560,6 +557,19 @@ fn refresh_locked_account_inner(
         native_account_snapshot(state, &config.config),
         config,
     ))
+}
+
+fn query_native_quota(state: &ServerState, control: QuotaControl<'_>) -> Result<Value, QuotaError> {
+    let binary = crate::services::runtime::helper_binary(state)?;
+    let auth = read_native_quota_auth(&state.backend.codex.auth_path)?;
+    let result = run_quota_query(&auth, &binary, control, false).map(|result| result.quota);
+    state
+        .backend
+        .quota
+        .observe_credential("@native", &result, || {
+            sampler::credential_fingerprint(&auth, false)
+        });
+    result
 }
 
 fn refresh_locked_account(
@@ -723,28 +733,47 @@ pub(crate) fn refresh_account_serialized(
     state: &ServerState,
     account_id: &str,
 ) -> Result<Value, QuotaError> {
-    crate::services::observation::operation::observe(
-        &state.backend.diagnostics,
-        None,
-        "quota_read",
-        |receipt| {
-            receipt.subject(account_id);
-            receipt.automatic_feedback();
-            let result = receipt.step("refresh_quota", || {
-                with_refresh_target(state, account_id, |replacement, authorized| {
+    refresh_account(state, account_id, false).expect("explicit quota refresh is never skipped")
+}
+
+fn refresh_account(
+    state: &ServerState,
+    account_id: &str,
+    background: bool,
+) -> Option<Result<Value, QuotaError>> {
+    with_refresh_target(state, account_id, |replacement, authorized| {
+        if background
+            && authorized.is_ok()
+            && sampler::paused(state, replacement.unwrap_or(account_id))
+        {
+            return None;
+        }
+        Some(crate::services::observation::operation::observe(
+            &state.backend.diagnostics,
+            None,
+            "quota_read",
+            |receipt| {
+                receipt.subject(account_id);
+                receipt.automatic_feedback();
+                let result = receipt.step("refresh_quota", || {
                     authorized?;
-                    refresh_locked_account(state, account_id, replacement)
-                })
-                .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))??
-                .public(state, account_id)
-                .map(|(account, _)| account)
-            });
-            if let Err(error) = &result {
-                commands::observe_quota_error(receipt, error, false);
-            }
-            result
-        },
-    )
+                    refresh_locked_account(state, account_id, replacement)?
+                        .public(state, account_id)
+                        .map(|(account, _)| account)
+                });
+                if let Err(error) = &result {
+                    commands::observe_quota_error(receipt, error, false);
+                }
+                result
+            },
+        ))
+    })
+    .unwrap_or_else(|| {
+        Some(Err(QuotaError::new(
+            "Codex account quota check failed",
+            "quota_error",
+        )))
+    })
 }
 
 #[derive(Clone, Default)]

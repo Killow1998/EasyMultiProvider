@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn recovery_requires_matching_scope_recent_rejection_and_deduplicates_bytes() {
-    let prior = json!({"dialect":"codex_native","route":"responses","thread_ref":"t","session_ref":"s","turn_ref":"u","provider_id":"p","model_id":"m","has_previous_response":true,"error_code":"previous_response_not_found","request_id":"aaaaaaaaaaaaaaaa","observed_at":"2026-10-12T00:00:00Z"});
+    let prior = json!({"dialect":"codex_native","route":"responses","thread_ref":"t","session_ref":"s","turn_ref":"u","provider_id":"p","model_id":"m","caller_ref":"caller-a","has_previous_response":true,"error_code":"previous_response_not_found","request_id":"aaaaaaaaaaaaaaaa","observed_at":"2026-10-12T00:00:00Z"});
     let recent = VecDeque::from([prior.clone()]);
     let mut current = prior.clone();
     current["has_previous_response"] = json!(false);
@@ -21,6 +21,7 @@ fn recovery_requires_matching_scope_recent_rejection_and_deduplicates_bytes() {
         );
     }
     for key in [
+        "caller_ref",
         "thread_ref",
         "session_ref",
         "turn_ref",

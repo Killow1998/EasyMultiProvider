@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+## 0.17.1 (2026-12-26)
+
+### 中文
+
+**桌面启动**
+
+- **再次打开 EMP，回到已有的管理页。** 从桌面重复启动时，EMP 会核对正在运行的服务是否使用同一份配置。登录系统时若服务已在运行，不会再弹窗。
+- **启动失败时能看出原因。** EMP 会区分配置被占用、锁文件路径异常、无法打开锁文件和端口冲突，并给出相应的处理建议。
+
+**额度与统计**
+
+- **登录失效后暂停自动查额度。** 账号页仍提示如何恢复，也可以手动刷新。更换凭据后自动恢复查询。失效登录不再列为反馈问题。
+- **多个 CPA 号池可以同时查额度。** 单次查询的等待时间从 5 秒延长到 45 秒。查询超时归入网络诊断。
+- **Claude CPA 额度明细区分授权失效和查询限流。** 两者可以同时显示。过期读数标注上次采集时间，不显示重置倒计时，也不计入号池汇总。
+- **修正 WebSocket 调用统计。** 部分上游返回的额度耗尽错误曾被记为 502，现在按实际返回的 429 和额度原因显示。
+
+**问题反馈**
+
+- **网络波动不再挤掉待处理的问题。** 可在「最近问题」下展开「诊断记录」，查看网络故障和已恢复的续接。只有关联到原请求的重试成功才算恢复，下一轮对话成功不会清掉上一轮的失败。
+
+本次仅更新 EMP Core，无需更新模组或团队服务端。
+
+### English
+
+**Desktop startup**
+
+- **Open EMP again to return to the existing WebUI.** EMP verifies that the running service uses the same configuration. Starting at sign-in stays quiet if that service is already running.
+- **See why startup failed.** EMP distinguishes a configuration in use from an invalid lock path, an inaccessible lock file or a port conflict, and suggests what to check.
+
+**Quota and statistics**
+
+- **Automatic quota checks pause when a login expires.** The account page still shows how to restore access and lets you refresh manually. Checks resume when credentials change. Expired logins no longer appear as feedback problems.
+- **A slow CPA pool no longer holds up every other pool.** EMP can check several pools in parallel and allows 45 seconds per query instead of 5. Timeouts appear in network diagnostics.
+- **Claude CPA quota details distinguish expired authorization from rate limits.** Both can appear together. Stale readings show when they were collected, without a reset countdown, and do not count toward the pool total.
+- **WebSocket statistics now show quota errors correctly.** Some upstream 429 responses indicating exhausted quota were recorded as 502 errors. EMP now shows the reported status and reason.
+
+**Feedback**
+
+- **Network interruptions no longer crowd out unresolved problems.** Expand **Diagnostics** under **Recent problems** to see network failures and recovered continuations. Only a successful retry linked to the original request counts as recovery. A successful later turn does not clear an earlier failure.
+
+Only EMP Core changes in this release. No module or Team server update is required.
+
 ## 0.17.0 (2026-12-24)
 
 ### 中文

@@ -316,6 +316,7 @@ fn import_credentials(
             })?;
             receipt.check("account_and_configuration_committed", Some(true));
             state.backend.accounts.forget_pending_rotation(&auth_path);
+            state.backend.quota.credentials_changed(account_id);
             if let Ok(mut cancellations) = state.backend.accounts.quota_refresh_cancellations.lock()
             {
                 cancellations.insert(account_id.to_owned(), Arc::new(AtomicBool::new(false)));

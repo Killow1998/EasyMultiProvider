@@ -190,7 +190,7 @@ fn startup_failures_are_recorded_before_backend_or_listener_exists() {
             if invalid_config {
                 "config_error"
             } else {
-                "io_error"
+                "port_in_use"
             }
         );
         assert!(

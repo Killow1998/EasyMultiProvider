@@ -488,7 +488,7 @@ impl EventError {
         };
         Some(Self {
             origin,
-            code: schema::id(&error["code"]),
+            code: schema::id(emp_router::stream_error_code(error)),
         })
     }
 }

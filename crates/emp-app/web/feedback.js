@@ -8,6 +8,7 @@ function createFeedback({api, $, esc, openModal, closeModal, notifications, getL
   const text = (chinese, english) => zh() ? chinese : english;
   const strings = {
     recent:['最近问题','Recent problems'], title:['反馈问题','Send feedback'],
+    diagnostics:['诊断记录','Diagnostics'],
     direct:['反馈当前页面','Report the current page'], report:['反馈','Report'],
     participate:['参与问题反馈','Participate in problem feedback'],
     closeInfo:['关闭后会清除本机反馈摘要和反馈用的操作记录，并取消尚未发出的报告。已送达的报告和已导出的文件不受影响。','Turning this off clears local problem summaries and feedback activity, and cancels unsent reports. Delivered reports and exported files are unaffected.'],
@@ -71,7 +72,9 @@ function createFeedback({api, $, esc, openModal, closeModal, notifications, getL
     configuration_update:['保存设置','Save settings'],catalog_preference:['保存模型显示设置','Save catalog settings'],
     account_import:['导入账号','Import account'],account_delete:['移除账号','Remove account'],
     migration_export:['导出迁移包','Export migration bundle'],migration_import:['导入迁移包','Import migration bundle'],
-    migration_preview:['检查迁移包','Review migration bundle'],provider_balance:['查询服务余额','Read service balance']
+    migration_preview:['检查迁移包','Review migration bundle'],provider_balance:['查询服务余额','Read service balance'],
+    claude_pool_quota:['查询 Claude CPA 池额度','Read Claude CPA pool quota'],
+    codex_pool_quota:['查询 Codex CPA 池额度','Read Codex CPA pool quota']
   });
   const causes = {network:'network',sign_in_required:'signIn',quota_exhausted:'exhausted',expected:'expected',unexpected:'unexpected',unclassified:'unclassified'};
   const outcomes = {failed:'failed',partial:'partial',automatic_recovery:'automatic',succeeded_later:'sameOperation',unknown:'unknown'};
@@ -206,21 +209,25 @@ function createFeedback({api, $, esc, openModal, closeModal, notifications, getL
     history.querySelector('.feedback-tasks').innerHTML = state.deliveries.map(taskHtml).join('');
   }
 
-  async function recent({page = null, preserve = false} = {}) {
+  async function recent({page = null, preserve = false, showDiagnostics = false} = {}) {
     if (!state.enabled) return;
     const entryPage = page ?? currentPage();
     if (!preserve) discard();
     const panel = view('recent',word('recent'),`<p class="muted" role="status">${esc(text('正在读取…','Loading…'))}</p>`);
     try {
-      const [{problems}] = await Promise.all([call('recent'),refresh()]);
+      const [{problems, diagnostics = []}] = await Promise.all([call('recent'),refresh()]);
       if (!panel.isConnected) return;
-      panel.innerHTML = `<ul class="feedback-items">${problems.map(issue => `<li><button type="button" class="secondary feedback-item" data-feedback-issue="${esc(issue.id)}"><strong>${issue.unread ? '<span class="feedback-mark" aria-hidden="true"></span>' : ''}${esc(localized(issue))}</strong><small>${esc(reportTime(issue.updated_at))}${issue.summary.occurrences > 1 ? ' · ×'+issue.summary.occurrences : ''}</small></button></li>`).join('')}</ul>
+      const issueList = issues => `<ul class="feedback-items">${issues.map(issue => `<li><button type="button" class="secondary feedback-item" data-feedback-issue="${esc(issue.id)}"><strong>${issue.unread ? '<span class="feedback-mark" aria-hidden="true"></span>' : ''}${esc(localized(issue))}</strong><small>${esc(reportTime(issue.updated_at))}${issue.summary.occurrences > 1 ? ' · ×'+issue.summary.occurrences : ''}</small></button></li>`).join('')}</ul>`;
+      panel.innerHTML = `${issueList(problems)}
         ${problems.length ? '' : `<p class="muted">${esc(word('empty'))}</p>`}
-        <div class="feedback-actions">${makeButton('direct','data-feedback-manual','primary')}${problems.length ? makeButton('clear','data-feedback-clear') : ''}</div>
+        ${diagnostics.length ? `<details class="feedback-diagnostics"${showDiagnostics ? ' open' : ''}><summary>${esc(word('diagnostics'))}</summary>${issueList(diagnostics)}</details>` : ''}
+        <div class="feedback-actions">${makeButton('direct','data-feedback-manual','primary')}${problems.length || diagnostics.length ? makeButton('clear','data-feedback-clear') : ''}</div>
         <section data-feedback-history><h3>${esc(text('发送记录','Delivery history'))}</h3><ul class="feedback-tasks"></ul></section>`;
       panel.querySelector('[data-feedback-manual]').onclick = () => startEditor(null,entryPage,() => recent({page:entryPage}));
       for (const button of panel.querySelectorAll('[data-feedback-issue]')) {
-        button.onclick = () => openIssue(button.dataset.feedbackIssue,entryPage,() => recent({page:entryPage}));
+        button.onclick = () => openIssue(button.dataset.feedbackIssue,entryPage,() => recent({
+          page:entryPage, showDiagnostics:Boolean(button.closest('.feedback-diagnostics')),
+        }));
       }
       panel.querySelector('[data-feedback-clear]')?.addEventListener('click',async () => {
         try { await call('clear'); channel?.postMessage('changed'); await recent({page:entryPage}); }

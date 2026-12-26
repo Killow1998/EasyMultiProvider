@@ -69,7 +69,7 @@ fn inspect_lock_path(path: &Path) -> Result<PathBuf, LockError> {
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(LockError::PathUnsafe),
+            Err(_) => return Err(LockError::OpenFailed),
         }
     }
     match fs::symlink_metadata(&candidate) {
@@ -78,7 +78,7 @@ fn inspect_lock_path(path: &Path) -> Result<PathBuf, LockError> {
         }
         Ok(_) => Ok(candidate),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
-        Err(_) => Err(LockError::PathUnsafe),
+        Err(_) => Err(LockError::OpenFailed),
     }
 }
 
@@ -226,9 +226,6 @@ fn try_lock_integration(file: &File) -> Result<TryLock, LockError> {
     match FileLock::try_lock(file) {
         Ok(()) => Ok(TryLock::Acquired),
         Err(TryLockError::WouldBlock) => Ok(TryLock::Contended),
-        Err(TryLockError::Error(error)) if error.raw_os_error() == Some(libc::EACCES) => {
-            Ok(TryLock::Contended)
-        }
         Err(TryLockError::Error(_)) => Err(LockError::AcquireFailed),
     }
 }

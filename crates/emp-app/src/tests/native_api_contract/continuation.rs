@@ -701,6 +701,18 @@ fn one_real_state_loss_recovers_once_then_continues_incrementally() {
         let upstream = Upstream::with_fault(20 * 1024 * 1024, fault);
         let (directory, server, model) = server(&upstream, true);
         let thread = "11111111-1111-4111-8111-111111111111";
+        let session = session_header(&server);
+        let feedback = |action: &Value| {
+            let reply = post(
+                &server,
+                "/api/feedback",
+                action.to_string().as_bytes(),
+                &[&session],
+            );
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        feedback(&json!({"action":"set_enabled","enabled":true}));
         let mut client = connect(&server, thread);
         let mut input = initial_input();
         input.truncate(8);
@@ -720,6 +732,10 @@ fn one_real_state_loss_recovers_once_then_continues_incrementally() {
         let mut socket_bytes_by_turn = vec![last_socket_bytes];
         let rejected = turn(&mut client, &small_request(&model, Some(&first), "window"));
         assert_eq!(rejected["error"]["code"], "previous_response_not_found");
+        let pending = feedback(&json!({"action":"recent"}));
+        let issue = pending["problems"][0]["id"].clone();
+        assert!(issue.is_string(), "{pending}");
+        assert_eq!(pending["problems"][0]["summary"]["outcome"], "failed");
         rejections += 1;
         client.close();
         client = connect(&server, thread);
@@ -756,6 +772,16 @@ fn one_real_state_loss_recovers_once_then_continues_incrementally() {
             last_socket_bytes = socket_bytes;
         }
         client.close();
+        let recent = feedback(&json!({"action":"recent"}));
+        assert_eq!(recent["problems"], json!([]));
+        assert!(
+            recent["diagnostics"].as_array().unwrap().iter().any(|row| {
+                row["id"] == issue
+                    && row["summary"]["outcome"] == "automatic_recovery"
+                    && row["unread"] == false
+            }),
+            "{recent}"
+        );
         let report = server.state.backend.diagnostics.snapshot();
         server.shutdown().unwrap();
         let stats = upstream.traffic.lock().unwrap();

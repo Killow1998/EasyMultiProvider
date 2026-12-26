@@ -193,7 +193,9 @@ fn serve(
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| configured["host"].as_str().unwrap_or("127.0.0.1"));
         if host != "127.0.0.1" {
-            return Err(AppError::HostNotLoopback);
+            let error = AppError::HostNotLoopback;
+            crate::lifecycle::startup_diagnostic::record(&config, launch, false, &error);
+            return Err(error);
         }
         let selected_port =
             port.unwrap_or_else(|| configured["port"].as_u64().unwrap_or(4200) as u16);
@@ -204,13 +206,6 @@ fn serve(
             launch,
         ) {
             Ok(()) => return Ok(()),
-            Err(AppError::ServiceOwned) if launch == Launch::Login => return Ok(()),
-            #[cfg(target_os = "linux")]
-            Err(AppError::ServiceOwned)
-                if launch.opens_browser() && desktop::reopen_healthy(selected_port) =>
-            {
-                return Ok(());
-            }
             Err(error) => error,
         };
         if launch == Launch::Login || !crate::startup_recovery::recoverable(&error) {
@@ -234,12 +229,43 @@ fn codex_home() -> Result<PathBuf, String> {
         .ok_or_else(|| AppError::CodexHomeUnavailable.to_string())
 }
 
-fn serve_error(error: AppError) -> String {
-    match &error {
+fn serve_error(error: &AppError, english: bool) -> String {
+    use emp_state::LockError;
+    match error {
+        AppError::ServiceLock(lock) => {
+            let (chinese, english_message) = match lock {
+                LockError::PathUnsafe => (
+                    "EMP 的状态目录或服务锁不是普通目录或文件。请检查链接或移走误放的文件／目录，再启动。",
+                    "The EMP state directory or service lock is not a regular directory or file. Check for links or misplaced files or folders, then start EMP again.",
+                ),
+                LockError::OpenFailed => (
+                    "无法打开 EMP 的服务锁。请检查状态目录的读写权限、磁盘和安全软件，再启动。",
+                    "EMP could not open its service lock. Check state-directory permissions, disk availability and security software, then start EMP again.",
+                ),
+                _ => (
+                    "无法锁定 EMP 状态目录。请检查文件系统是否支持文件锁，并将配置放在本机可写磁盘。",
+                    "EMP could not lock its state directory. Check filesystem locking support or move the configuration to a writable local drive.",
+                ),
+            };
+            return if english { english_message } else { chinese }.to_owned();
+        }
+        AppError::ServiceOwned => {
+            return if english {
+                "another EMP service owns this configuration. Open the existing EMP window, or quit that instance before starting EMP again."
+            } else {
+                "已有 EMP 进程占用此配置。请打开已有窗口，或退出原进程后再启动。"
+            }
+            .to_owned();
+        }
         AppError::CodexHomeUnavailable => return error.to_string(),
         AppError::Io(error) => {
             let hint = match error.kind() {
-                std::io::ErrorKind::AddrInUse => "another process is using the configured port",
+                std::io::ErrorKind::AddrInUse if !english => {
+                    return "其他进程正在使用 EMP 的端口。请退出占用端口的程序，或给 EMP 改用其他端口后再启动。".to_owned();
+                }
+                std::io::ErrorKind::AddrInUse => {
+                    "another process is using the configured port; stop that process or choose another EMP port before restarting"
+                }
                 std::io::ErrorKind::PermissionDenied => {
                     "access was denied; check file permissions, port restrictions and security software"
                 }
@@ -255,7 +281,6 @@ fn serve_error(error: AppError) -> String {
         _ => {}
     }
     match error {
-        AppError::ServiceOwned => "another EMP service owns this configuration",
         AppError::Config(_) | AppError::HostNotLoopback => "EMP configuration is invalid",
         _ => "EMP integration operation failed",
     }
@@ -270,8 +295,15 @@ pub(crate) fn run() -> Result<ExitCode, String> {
         && std::env::var_os("EMP_UPDATE_RESULT").is_none()
     {
         desktop::detach_service().map_err(|error| {
-            crate::tray::startup_error(&error.to_string(), false);
-            error.to_string()
+            let error = AppError::Io(error);
+            crate::lifecycle::startup_diagnostic::record(
+                &emp_state::config_path(),
+                Launch::Desktop,
+                false,
+                &error,
+            );
+            crate::tray::startup_error(&serve_error(&error, false), false);
+            serve_error(&error, true)
         })?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -292,7 +324,9 @@ pub(crate) fn run() -> Result<ExitCode, String> {
                 print!("{message}");
             }
         }
-        Cli::Resume => serve(None, None, None, Launch::Login).map_err(serve_error)?,
+        Cli::Resume => {
+            serve(None, None, None, Launch::Login).map_err(|error| serve_error(&error, true))?
+        }
         Cli::Control(command) => return command.run(),
         Cli::ImageMcp { base_url, key_file } => image_mcp::run(&base_url, &key_file)?,
         Cli::ClaudeTurnComplete(path) => {
@@ -340,11 +374,11 @@ pub(crate) fn run() -> Result<ExitCode, String> {
                 Launch::CustomDesktop
             };
             if let Err(error) = serve(config, host, port, launch) {
-                let message = serve_error(error);
+                let message = serve_error(&error, true);
                 if open_browser && crate::tray::available() {
                     let english = emp_state::load_configuration(Some(&path))
                         .is_ok_and(|config| config["language"] == "en");
-                    crate::tray::startup_error(&message, english);
+                    crate::tray::startup_error(&serve_error(&error, english), english);
                 }
                 return Err(message);
             }

@@ -11,6 +11,7 @@ pub(crate) enum AppError {
     ServerStopped,
     NativeRestoreBlocked(&'static str),
     ServiceOwned,
+    ServiceLock(emp_state::LockError),
     RandomUnavailable,
     CredentialKeyMissing,
     RecoveryIncomplete,
@@ -36,6 +37,7 @@ impl std::fmt::Display for AppError {
             Self::ServiceOwned => {
                 formatter.write_str("another EMP service owns this configuration")
             }
+            Self::ServiceLock(error) => write!(formatter, "service lock: {error}"),
             Self::ServerStopped => formatter.write_str("server task stopped before shutdown"),
             Self::NativeRestoreBlocked(reason) => {
                 write!(formatter, "native restoration blocked: {reason}")
@@ -95,5 +97,14 @@ impl From<emp_transport::HttpTransportError> for AppError {
 impl From<RequestLimitsError> for AppError {
     fn from(value: RequestLimitsError) -> Self {
         Self::RequestLimits(value)
+    }
+}
+
+impl From<emp_state::LockError> for AppError {
+    fn from(error: emp_state::LockError) -> Self {
+        match error {
+            emp_state::LockError::TimedOut(_) => Self::ServiceOwned,
+            error => Self::ServiceLock(error),
+        }
     }
 }

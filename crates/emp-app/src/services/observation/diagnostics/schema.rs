@@ -477,6 +477,12 @@ pub(crate) fn route_record(event: &Value, journal: &Journal) -> Value {
             record.insert(reference.into(), json!(retained));
         }
     }
+    if let Some(caller) = event["caller_id"]
+        .as_str()
+        .filter(|caller| !caller.is_empty())
+    {
+        record.insert("caller_ref".into(), json!(journal.pseudonym(caller)));
+    }
     for key in ["request_id", "continuation_recovery_from"] {
         if let Some(request) = event[key].as_str().filter(|value| {
             (16..=32).contains(&value.len())

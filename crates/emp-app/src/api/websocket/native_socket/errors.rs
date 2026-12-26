@@ -10,13 +10,11 @@ pub(super) fn cpa_rejected_continuation(event: &Value) -> bool {
         Some("response.failed") => &event["response"]["error"],
         _ => return false,
     };
-    let status = event["status"]
-        .as_u64()
-        .or_else(|| error["status"].as_u64());
+    let status = emp_router::reported_error_status(event, error);
     if !matches!(status, None | Some(400 | 404 | 422)) {
         return false;
     }
-    match error["code"].as_str().or_else(|| error["type"].as_str()) {
+    match emp_router::stream_error_code(error).as_str() {
         Some(
             "unsupported_parameter"
             | "unknown_parameter"

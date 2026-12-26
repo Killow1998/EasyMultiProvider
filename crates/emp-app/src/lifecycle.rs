@@ -1,3 +1,4 @@
+pub(crate) mod instance;
 mod login;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod memory;
@@ -5,6 +6,8 @@ mod resources;
 mod shutdown;
 mod signals;
 mod startup;
+pub(crate) mod startup_diagnostic;
+pub(crate) use startup::startup_error_class;
 #[cfg(windows)]
 mod windows;
 
@@ -128,7 +131,7 @@ pub(crate) fn run_server(
     if launch == Launch::Login && !resume.as_ref().is_some_and(login::LoginItem::registered) {
         return Ok(());
     }
-    let (server, signals) = ServerHandle::start_with_config_options_and_browser(
+    let result = ServerHandle::start_with_config_options_and_browser(
         host,
         port,
         &config_path,
@@ -136,7 +139,20 @@ pub(crate) fn run_server(
         emp_state::config::configured_codex_home().join("auth.json"),
         launch != Launch::Server,
         markers,
-    )?;
+    );
+    let (server, signals) = match result {
+        Err(AppError::ServiceOwned) if launch == Launch::Login => return Ok(()),
+        Err(AppError::ServiceOwned)
+            if !updating
+                && launch.opens_browser()
+                && crate::cli::desktop::reopen_healthy(&config_path, port) =>
+        {
+            return Ok(());
+        }
+        result => result.inspect_err(|error| {
+            startup_diagnostic::record(&config_path, launch, updating, error)
+        })?,
+    };
     if launch == Launch::Desktop
         && !updating
         && let Some(item) = &resume

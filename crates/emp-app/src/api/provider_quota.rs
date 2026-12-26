@@ -22,11 +22,16 @@ fn local_provider(state: &ServerState, id: &str) -> bool {
         })
 }
 
-pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> JsonReply {
+pub(crate) fn refresh(
+    state: &ServerState,
+    id: &str,
+    force: bool,
+    request_id: Option<&str>,
+) -> JsonReply {
     if local_provider(state, id) {
         return reply(crate::services::claude_cli::quota_query::refresh(state));
     }
-    match crate::services::cpa_quota::refresh(state, id, force) {
+    match crate::services::cpa_quota::refresh(state, id, force, request_id) {
         Some(value) => reply(Ok(value)),
         None => EntryError::NotFound.reply(),
     }

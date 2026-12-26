@@ -123,7 +123,7 @@ fn binary_identity(path: &Path) -> Result<BinaryIdentity, QuotaError> {
     }
 }
 
-pub(super) fn read_native_auth(path: &Path) -> Result<Value, QuotaError> {
+pub fn read_native_auth(path: &Path) -> Result<Value, QuotaError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|_| QuotaError::new("native auth.json is unavailable", "quota_error"))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_AUTH_BYTES {

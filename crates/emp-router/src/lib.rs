@@ -365,7 +365,10 @@ fn project_prepared_external_payload(
 
 mod errors;
 pub use errors::upstream_error;
-pub use errors::{normalize_upstream_error_event, upstream_retry_advice};
+pub use errors::{
+    normalize_upstream_error_event, reported_error_status, stream_error_code, stream_failure,
+    upstream_retry_advice,
+};
 mod external_route;
 mod external_stream;
 mod request_encoding;

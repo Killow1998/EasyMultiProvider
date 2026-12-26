@@ -255,13 +255,12 @@ impl ServerHandle {
             }),
         );
         let owner = if is_loopback(context.host) {
-            ServiceOwner::acquire(&state_root).map_err(|_| AppError::ServiceOwned)
+            ServiceOwner::acquire(&state_root).map_err(AppError::from)
         } else {
             Err(AppError::HostNotLoopback)
         };
         let owner = match owner {
             Ok(owner) => Arc::new(owner),
-            #[cfg(target_os = "linux")]
             Err(AppError::ServiceOwned) if context.open_browser => {
                 diagnostics.journal.abandon_unowned(
                     "info",
@@ -320,6 +319,17 @@ impl ServerHandle {
             Self::start_recorded(context, Arc::clone(&diagnostics), owner, startup)
                 .inspect_err(record_failure)?;
         let state = Arc::clone(&handle.state);
+        if diagnostics
+            .feedback
+            .reconcile_continuations(&state.backend.usage.ledger)
+            .is_err()
+        {
+            diagnostics.journal.event(
+                "warning",
+                "feedback_reconciliation_unavailable",
+                &serde_json::Value::Null,
+            );
+        }
         let modules = &state.backend.modules;
         let manager = &state.lifecycle.updates().manager;
         let mut signals = None;
@@ -506,17 +516,28 @@ impl ServerHandle {
     }
 }
 
-fn startup_error_fields(error: &AppError) -> serde_json::Value {
-    serde_json::json!({"error_class": match error {
+pub(crate) fn startup_error_class(error: &AppError) -> &'static str {
+    match error {
         AppError::HostNotLoopback => "host_not_loopback",
         AppError::ServiceOwned => "service_owned",
+        AppError::ServiceLock(error) => match error {
+            emp_state::LockError::PathUnsafe => "service_lock_path",
+            emp_state::LockError::OpenFailed => "service_lock_open",
+            emp_state::LockError::AcquireFailed => "service_lock_acquire",
+            _ => "service_lock_unavailable",
+        },
         AppError::WebSession(_) => "web_session_error",
         AppError::Config(_) => "config_error",
         AppError::Filesystem(_) => "filesystem_error",
+        AppError::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => "port_in_use",
         AppError::Io(_) => "io_error",
         AppError::Transport(_) => "transport_error",
         AppError::RequestLimits(_) => "request_limits_error",
         AppError::RandomUnavailable => "random_unavailable",
         _ => "startup_error",
-    }})
+    }
+}
+
+fn startup_error_fields(error: &AppError) -> serde_json::Value {
+    serde_json::json!({"error_class": startup_error_class(error)})
 }

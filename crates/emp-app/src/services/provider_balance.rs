@@ -1,6 +1,9 @@
 //! Official provider balances. Reads never run on the inference or startup path.
 mod adapters;
-use crate::{app::ServerState, services::feedback::Cause};
+use crate::{
+    app::ServerState,
+    services::feedback::{Cause, ServiceRead},
+};
 use adapters::{Balance, official};
 use emp_state::provider_api_key;
 use serde::Serialize;
@@ -119,8 +122,10 @@ pub(crate) fn refresh(
             .unwrap_or(Err("balance_timeout"))
         })
     };
-    let observed_at = crate::util::system_now();
+    let writer = super::accounts::quota_refresh_lock(state, &format!("balance:{identity}"))?;
+    let _commit = writer.lock().ok()?;
     let observation = {
+        let observed_at = crate::util::system_now();
         let mut cache = state
             .backend
             .provider_balances
@@ -174,11 +179,12 @@ pub(crate) fn refresh(
             _ => Cause::Unexpected,
         });
         let subject = state.backend.diagnostics.journal.pseudonym(&identity);
-        feedback.observe_balance(
+        feedback.observe_service_read(
             epoch,
             request_id,
             &subject,
-            cause,
+            ServiceRead::ProviderBalance,
+            cause.map(|cause| (cause, None)),
             started.elapsed().as_millis() as u64,
         );
     }

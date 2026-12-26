@@ -46,6 +46,7 @@
 .feedback-shot-preview:not(:empty) { margin-top: 8px; }
 .feedback-shot-preview img, .feedback-image { max-width: 100%; max-height: 240px; object-fit: contain; }
 .feedback-items, .feedback-tasks { margin: 0; padding: 0; list-style: none; }
+.feedback-diagnostics[open] > summary { margin-bottom: 7px; }
 .feedback-items:empty { display: none; }
 .feedback-items li + li, .feedback-tasks li + li { margin-top: 7px; }
 .feedback-items .feedback-item { display: grid; justify-content: stretch; gap: 5px; width: 100%; height: auto; padding: 9px; white-space: normal; text-align: left; }

@@ -8,7 +8,8 @@ use std::{
 use rustix::{
     io::Errno,
     process::{
-        Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process, kill_process_group, waitid,
+        Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, getppid, kill_process,
+        kill_process_group, waitid,
     },
 };
 #[cfg(windows)]
@@ -18,7 +19,8 @@ use windows_sys::Win32::{
     Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     System::{
         Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
         Threading::{
@@ -27,6 +29,36 @@ use windows_sys::Win32::{
         },
     },
 };
+
+#[cfg(unix)]
+pub fn parent_process_id() -> Option<u32> {
+    getppid().map(|pid| pid.as_raw_pid() as u32)
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "Owned Toolhelp snapshot; each call receives a live handle and a writable, correctly sized entry"
+)]
+pub fn parent_process_id() -> Option<u32> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+        if entry.th32ProcessID == std::process::id() {
+            return (entry.th32ParentProcessID != 0).then_some(entry.th32ParentProcessID);
+        }
+        found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    None
+}
 
 pub struct ProcessTree {
     stopped: Mutex<bool>,
