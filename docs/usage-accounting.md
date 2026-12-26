@@ -138,13 +138,15 @@ window fields for OpenAI CPA.
 | `remaining_percent` | Number from 0 to 100, or `null` if unknown. Zero is an observed exhausted window. |
 | `resets_at` | RFC 3339 timestamp with a timezone, or `null` if unknown. |
 | `checked_at`, `as_of` | Snapshot/account timestamps or `null`; both may be omitted. |
+| Account `quota_auth_status` | Optional. Set to `reauthorize` if the account needs a new login. |
+| Account `reason`, `retry_at` | Optional. For `upstream_http_429` or `quota_backoff`, EMP shows a rate limit and, if provided, the retry time (RFC 3339 or Unix seconds). This can appear alongside a login warning. |
 
 The example displays 40% for 5h and 20% for 7d. EMP rounds the displayed
 percentage upward and retains fractional precision in trend samples. The
 selected pool or account shows both windows together.
 
 Serve a cached observer snapshot rather than querying every account during each
-EMP read. EMP reads at most 2 MiB and waits up to five seconds. Its background
+EMP read. EMP reads at most 2 MiB and waits up to 45 seconds per pool. Its background
 sampler refreshes every five minutes; manual refresh reads immediately. Trend
 queries use EMP's local fifteen-day history, so the CPA needs no history API.
 HTTP 404/405 means the quota endpoint is unavailable; model calls remain
