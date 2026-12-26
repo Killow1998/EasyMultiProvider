@@ -67,16 +67,12 @@ impl ErrorPresentation {
             return None;
         }
         let mut candidate = event.clone();
-        let status = event["status"]
-            .as_u64()
-            .or_else(|| event["error"]["status"].as_u64())
-            .or_else(|| event["response"]["error"]["status"].as_u64())
-            .unwrap_or(0) as u16;
         let detail = if candidate["type"] == "response.failed" {
             candidate.pointer_mut("/response/error")?
         } else {
             candidate.get_mut("error")?
         };
+        let status = emp_router::reported_error_status(event, detail).unwrap_or_default();
         if upstream
             && detail.get("retry_after_seconds").is_none()
             && let Some(delay) = emp_router::upstream_retry_advice(event)
@@ -96,7 +92,7 @@ impl ErrorPresentation {
                 .as_str()
                 .unwrap_or(if self.selected { "upstream" } else { "emp" })
         };
-        let code = detail["code"]
+        let code = emp_router::stream_error_code(detail)
             .as_str()
             .or_else(|| detail["error_class"].as_str())
             .unwrap_or("");
@@ -164,7 +160,17 @@ impl ErrorPresentation {
                     | "upstream_capacity" => ("模型拥堵", "model overloaded"),
                     "context_length_exceeded" => ("模型上下文超限", "model context limit exceeded"),
                     "request_too_large" => ("单次请求体积超限", "request byte-size limit exceeded"),
-                    _ if status == 429 || matches!(code, "rate_limit_exceeded" | "rate_limit") => {
+                    _ if matches!(status, 0 | 429)
+                        && emp_transport::is_quota_exhausted_code(reason) =>
+                    {
+                        ("额度已用尽", "usage limit reached")
+                    }
+                    _ if status == 429
+                        || matches!(
+                            code,
+                            "rate_limit_exceeded" | "rate_limit" | "rate_limit_error"
+                        ) =>
+                    {
                         ("请求受限", "rate limit reached")
                     }
                     _ if matches!(status, 401 | 403) => ("登录或授权失败", "authentication failed"),

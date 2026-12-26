@@ -21,7 +21,8 @@ function presentationObserveRequestErrors(snapshot) {
 }
 function presentationRequestError(record) {
   const status=Number(record.http_status);
-  const reason=status===429?tr("services.quota_or_request_rate_limited")
+  const reason=record.failure_reason === 'quota_exhausted' ? tr('reports.quota_exhausted')
+    :status===429?tr("services.quota_or_request_rate_limited")
     :[401,403].includes(status)?tr("services.authentication_or_access_denied")
     :status>=500?tr("services.the_service_is_unavailable")
     :tr("services.the_model_request_did_not_complete");

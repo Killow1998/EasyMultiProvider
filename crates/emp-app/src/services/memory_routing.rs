@@ -201,7 +201,9 @@ pub(super) fn observe(status: &MemoryStatus, events: &ManagementEvents, event: &
     ) {
         return;
     }
-    let reason = if event["error_class"] == "usage_limit_reached" {
+    let reason = if event["failure_reason"] == "quota_exhausted"
+        || event["error_class"] == "usage_limit_reached"
+    {
         Some("quota_exhausted")
     } else if event["status"] == 429 {
         Some("rate_limited")

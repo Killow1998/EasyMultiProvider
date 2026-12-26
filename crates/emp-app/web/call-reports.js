@@ -34,6 +34,7 @@ function createCallReports({api, getActivity, getState, openModal, $, esc, tr, m
     const wait = n(row.retry_after_seconds);
     const sent = retries === null ? '' : retries > 0 ? tr("reports.retries_sent",{count:number(retries)}) : tr("reports.no_retry_sent");
     if (wait !== null) return [tr("reports.upstream_retry_after",{seconds:number(wait)}),sent].filter(Boolean).join(' ');
+    if (row.failure_reason === 'quota_exhausted') return [tr('reports.quota_exhausted'),sent].filter(Boolean).join(' ');
     if (row.error_class === 'rate_limit') return [tr("reports.the_upstream_is_rate_limiting_requests_check_quota_and"),sent].filter(Boolean).join(' ');
     return retries > 0 ? sent : '';
   }

@@ -7,17 +7,34 @@ use emp_transport::{
 };
 use serde_json::Value;
 
+pub fn reported_error_status(outer: &Value, inner: &Value) -> Option<u16> {
+    [outer, inner].into_iter().find_map(|source| {
+        ["status", "status_code"].into_iter().find_map(|key| {
+            let status = u16::try_from(source[key].as_u64()?).ok()?;
+            (400..600).contains(&status).then_some(status)
+        })
+    })
+}
+
+pub fn stream_error_code(error: &Value) -> &Value {
+    if error["code"].as_str().is_some_and(|s| !s.is_empty()) {
+        &error["code"]
+    } else {
+        &error["type"]
+    }
+}
+
+fn limit_error(code: &str) -> bool {
+    matches!(code, "rate_limit_exceeded" | "rate_limit_error")
+        || emp_transport::is_quota_exhausted_code(code)
+}
+
 pub(crate) fn check_chat_error(value: &Value) -> Result<(), RouterError> {
     let error = &value["error"];
     if !emp_domain::json_truthy(error) {
         return Ok(());
     }
-    let reported = [error, value].into_iter().find_map(|source| {
-        ["status", "status_code"].into_iter().find_map(|key| {
-            let status = u16::try_from(source[key].as_u64()?).ok()?;
-            (400..600).contains(&status).then_some(status)
-        })
-    });
+    let reported = reported_error_status(error, value);
     let code = error["code"].as_str();
     let kind = error["type"].as_str();
     let status = reported.or_else(|| {
@@ -26,7 +43,7 @@ pub(crate) fn check_chat_error(value: &Value) -> Result<(), RouterError> {
             .flatten()
             .find_map(|field| match field {
                 "model_not_found" => Some(404),
-                "rate_limit_exceeded" | "rate_limit_error" => Some(429),
+                field if limit_error(field) => Some(429),
                 "invalid_request_error"
                 | "invalid_parameter"
                 | "unsupported_parameter"
@@ -119,22 +136,23 @@ fn event_failure(event: &Value) -> Option<emp_transport::UpstreamFailure> {
         event.get("response")?.get("error")?
     } else {
         event.get("error")?
-    }
-    .as_object()?;
-    let status = event
-        .get("status")
-        .and_then(Value::as_u64)
-        .or_else(|| error.get("status").and_then(Value::as_u64))
-        .and_then(|value| u16::try_from(value).ok())
-        .filter(|status| (400..600).contains(status))
-        .unwrap_or(502);
-    Some(http_failure(HttpFailureInput {
+    };
+    error.is_object().then(|| stream_failure(event, error))
+}
+
+pub fn stream_failure(event: &Value, error: &Value) -> emp_transport::UpstreamFailure {
+    let code = stream_error_code(error).as_str();
+    let status = reported_error_status(event, error).unwrap_or_else(|| {
+        if code.is_some_and(limit_error) {
+            429
+        } else {
+            502
+        }
+    });
+    http_failure(HttpFailureInput {
         status,
-        detail: error.get("message").and_then(Value::as_str).unwrap_or(""),
-        upstream_code: error
-            .get("code")
-            .or_else(|| error.get("type"))
-            .and_then(Value::as_str),
+        detail: error["message"].as_str().unwrap_or(""),
+        upstream_code: code,
         proxy_evidence: false,
         retry_after_seconds: error
             .get("retry_after_seconds")
@@ -149,7 +167,7 @@ fn event_failure(event: &Value) -> Option<emp_transport::UpstreamFailure> {
                     .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))?;
                 crate::parse_retry_after(value.as_str())
             }),
-    }))
+    })
 }
 
 pub fn normalize_upstream_error_event(event: &mut Value) -> Option<emp_transport::UpstreamFailure> {

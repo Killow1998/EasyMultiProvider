@@ -612,19 +612,23 @@ impl PendingRequest {
                         "upstream"
                     })
             );
-            self.event["error_code"] = json!(schema::id(&error["code"]));
-            self.event["failure_reason"] = json!(schema::id(&error["failure_reason"]));
+            let failure = emp_router::stream_failure(event, error);
+            let mut reason = schema::id(&error["failure_reason"]);
+            let fallback_class = match failure.status {
+                401 | 402 | 403 | 429 => {
+                    if reason.is_empty() {
+                        reason = failure.failure_reason.unwrap_or_default();
+                    }
+                    failure.error_class
+                }
+                _ => emp_transport::FailureClass::StreamError,
+            };
+            self.event["error_code"] = json!(schema::id(emp_router::stream_error_code(error)));
+            self.event["failure_reason"] = json!(reason);
             self.status(
-                event["status"]
-                    .as_u64()
-                    .or_else(|| error["status"].as_u64())
-                    .filter(|status| (400..=599).contains(status))
-                    .unwrap_or(502) as u16,
-                emp_transport::normalize_error_class(
-                    error.get("error_class").and_then(Value::as_str),
-                    emp_transport::FailureClass::StreamError,
-                )
-                .as_str(),
+                failure.status,
+                emp_transport::normalize_error_class(error["error_class"].as_str(), fallback_class)
+                    .as_str(),
             );
         }
         if terminal {
