@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## 0.17.2 (2026-12-29)
+
+### 中文
+
+**OpenAI CPA**
+
+- **只用 EMP Local Key 也能识别模型能力。** 号池目录没有提供完整信息时，EMP 按上游模型 ID 匹配订阅目录或本机 Codex 自带的目录，补齐可用的上下文窗口、思考强度和速度选项。仍遵守号池声明的限制。
+- **选中 Fast 后才请求优先档。** 对支持该选项的模型，EMP 会将 priority 传给号池。实际能否使用优先档由号池决定。
+
+**WebSocket 连接**
+
+- **空闲连接断开后，Codex 能及时重连。** 原生订阅的上游连接在两次请求之间关闭时，EMP 会通知 Codex，避免下一轮继续引用失效的连接。
+- **区分建连失败和上游返回的 502。** 诊断分别记录代理隧道、TLS 和 WebSocket 升级的耗时。代理拒绝建立隧道时，EMP 不再误判为模型服务不支持 WebSocket。
+
+**更新提醒**
+
+- **管理页一直开着也会检查更新。** 页面保持可见时，EMP 会按原有间隔检查 Core 新版本，无需切换标签页或手动刷新。
+
+本次仅更新 EMP Core，无需更新模组或团队服务端。
+
+### English
+
+**OpenAI CPA**
+
+- **Model options are available with just an EMP Local Key.** When the pool returns an incomplete catalog, EMP matches the upstream model ID against subscription catalogs or the catalog bundled with the installed Codex. It fills in missing context, reasoning and speed options while respecting the pool’s limits.
+- **Fast requests priority only when selected.** For models that offer Fast, EMP passes the priority request to the pool. The pool decides whether it can serve that tier.
+
+**WebSocket connections**
+
+- **Codex can reconnect when an idle connection closes.** If a native subscription’s upstream connection closes between requests, EMP notifies Codex so the next turn can use a fresh connection.
+- **Diagnostics distinguish connection failures from upstream 502 responses.** They show separate timings for the proxy tunnel, TLS and the WebSocket upgrade. A rejected proxy tunnel no longer marks the model service as incompatible with WebSocket.
+
+**Update notifications**
+
+- **An open management page keeps checking for updates.** While the page is visible, EMP checks for Core updates at the usual interval without requiring a refresh or a tab switch.
+
+This release updates EMP Core only. No module or team server update is required.
+
 ## 0.17.1 (2026-12-26)
 
 ### 中文
