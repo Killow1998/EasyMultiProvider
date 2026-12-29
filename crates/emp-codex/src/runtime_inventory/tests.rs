@@ -222,6 +222,51 @@ fn selected_trusted_version_never_probes_a_cold_stale_or_changed_cache() {
 }
 
 #[test]
+fn bundled_catalog_reads_do_not_rescan_an_unchanged_stale_runtime_inventory() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let root = private_dir();
+    let home = root.path().join("codex-home");
+    let user_home = root.path().join("user-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&user_home).unwrap();
+    let write_runtime = |file: &str, slug: &str| {
+        let body = format!(
+            "case \"$*\" in --version) echo 'codex-cli 0.180.0';; 'debug models --bundled') echo '{{\"models\":[{{\"slug\":\"{slug}\"}}]}}';; *) exit 1;; esac"
+        );
+        script(root.path(), file, &body, 0o700)
+    };
+    let binary = write_runtime("codex", "original");
+    let inventory = RuntimeInventory::with_discovery(
+        home,
+        user_home,
+        Some(binary.clone()),
+        Some(OsString::new()),
+        Vec::new(),
+    );
+
+    let original = inventory.bundled_models().unwrap();
+    assert_eq!(original["models"][0]["slug"], "original");
+    let record_check_time = |checked| {
+        let mut cache = inventory.cache.lock().unwrap();
+        Arc::get_mut(cache.as_mut().unwrap()).unwrap().checked = checked;
+    };
+    let stale = Instant::now()
+        .checked_sub(Duration::from_secs(120))
+        .unwrap();
+    record_check_time(stale);
+    assert!(Arc::ptr_eq(&original, &inventory.bundled_models().unwrap()));
+
+    record_check_time(Instant::now());
+    std::fs::rename(write_runtime("replacement", "updated"), binary).unwrap();
+    assert_eq!(
+        inventory.bundled_models().unwrap()["models"][0]["slug"],
+        "updated"
+    );
+}
+
+#[test]
 fn unavailable_configured_launcher_is_reported_without_probing_it() {
     use super::{discovery::Candidate, observe_candidate};
 

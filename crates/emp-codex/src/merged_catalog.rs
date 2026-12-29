@@ -35,7 +35,15 @@ pub fn build_catalog_with_registry(
     duplicates: &BTreeMap<String, String>,
     registry: RegistrySource,
 ) -> Value {
-    build_catalog_with_origins(config, native, account_catalogs, duplicates, registry, None)
+    build_catalog_with_origins(
+        config,
+        native,
+        account_catalogs,
+        duplicates,
+        registry,
+        None,
+        None,
+    )
 }
 
 pub enum CatalogOrigin {
@@ -81,6 +89,7 @@ pub fn build_catalog_with_origins(
     account_catalogs: &BTreeMap<String, Value>,
     duplicates: &BTreeMap<String, String>,
     registry: RegistrySource,
+    bundled: Option<&Value>,
     mut origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
 ) -> Value {
     let mut hidden = strings(config.get("native_hidden_models"));
@@ -183,7 +192,7 @@ pub fn build_catalog_with_origins(
         }
     }
     let providers = array(config.get("providers"));
-    let references = pool::references(config, native, account_catalogs);
+    let references = pool::references(config, native, account_catalogs, bundled);
     let mut external: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let empty = json!({});
     for (index, model) in array(config.get("models")).iter().enumerate() {

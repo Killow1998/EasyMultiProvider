@@ -5,6 +5,15 @@ pub async fn discover_generic_models(
     provider: &Map<String, Value>,
     official_models: &OfficialModels,
 ) -> Result<Vec<Value>, RouterError> {
+    discover_generic_models_for_client(client, provider, official_models, None).await
+}
+
+pub(super) async fn discover_generic_models_for_client(
+    client: &HttpClient,
+    provider: &Map<String, Value>,
+    official_models: &OfficialModels,
+    codex_client_version: Option<&str>,
+) -> Result<Vec<Value>, RouterError> {
     if provider.get("auth_mode").and_then(Value::as_str) != Some("api_key") {
         return Err(discovery_error(
             RouterErrorKind::InvalidRequest,
@@ -50,26 +59,72 @@ pub async fn discover_generic_models(
     if host.as_deref() == Some("openrouter.ai") {
         get_json(client, &format!("{base}/key"), headers.clone(), &mut budget).await?;
     }
-    let value = get_json(client, &format!("{base}/models"), headers, &mut budget).await?;
-    project_generic_models(&value)
+    let list_url = format!("{base}/models");
+    let codex_pool = provider.get("cpa").and_then(Value::as_str) == Some("codex");
+    let value = if let Some(version) = codex_client_version.filter(|_| codex_pool) {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_version", version)
+            .finish();
+        let mut codex_headers = headers.clone();
+        codex_headers.insert("User-Agent".into(), format!("codex_cli_rs/{version}"));
+        match get_json(
+            client,
+            &format!("{list_url}?{query}"),
+            codex_headers,
+            &mut budget,
+        )
+        .await
+        {
+            Ok(value)
+                if ["models", "data"]
+                    .into_iter()
+                    .any(|field| value.get(field).is_some_and(Value::is_array)) =>
+            {
+                value
+            }
+            Err(error)
+                if error.kind() == RouterErrorKind::Protocol
+                    || matches!(error.status(), 400 | 404 | 422) =>
+            {
+                get_json(client, &list_url, headers, &mut budget).await?
+            }
+            Err(error) => return Err(error),
+            Ok(_) => get_json(client, &list_url, headers, &mut budget).await?,
+        }
+    } else {
+        get_json(client, &list_url, headers, &mut budget).await?
+    };
+    project_models(&value, codex_pool)
         .map(|models| official_models.enrich_discovered_models(provider, models))
 }
 
 pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, RouterError> {
-    let items = value
-        .get("data")
+    project_models(value, false)
+}
+
+fn project_models(value: &Map<String, Value>, codex_pool: bool) -> Result<Vec<Value>, RouterError> {
+    let codex_catalog = value
+        .get("models")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+        .filter(|_| codex_pool);
+    let items = codex_catalog.or_else(|| value.get("data").and_then(Value::as_array));
     let mut result = Vec::new();
-    for item in items {
+    for item in items.into_iter().flatten() {
         if result.len() >= MAX_DISCOVERED_MODELS {
             return Err(model_count_error());
         }
         let Some(item) = item.as_object() else {
             continue;
         };
-        let Some(model_id) = model_id(item.get("id")) else {
+        let id = if codex_catalog.is_some() {
+            item.get("slug")
+                .and_then(Value::as_str)
+                .filter(|slug| valid_model_id(slug))
+                .map(str::to_owned)
+        } else {
+            model_id(item.get("id"))
+        };
+        let Some(model_id) = id else {
             continue;
         };
         let total_context = positive_int(first_truthy(item, &["context_window", "context_length"]));
@@ -107,8 +162,28 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
             .get("supports_image_detail_original")
             .or_else(|| architecture.and_then(|value| value.get("supports_image_detail_original")));
         let supports_image_detail = raw_image_detail.and_then(Value::as_bool).unwrap_or(false);
-        let (supports_reasoning, reasoning_levels) = advertised_reasoning(item);
-        let supports_summaries = advertised_reasoning_summaries(item);
+        let (mut supports_reasoning, mut reasoning_levels) = advertised_reasoning(item);
+        if codex_pool
+            && (item.get("supports_reasoning") == Some(&Value::Bool(false))
+                || ["supported_reasoning_levels", "reasoning_levels"]
+                    .into_iter()
+                    .any(|field| {
+                        item.get(field)
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                    }))
+        {
+            supports_reasoning = Some(false);
+            reasoning_levels.clear();
+        }
+        let supports_summaries = advertised_reasoning_summaries(item).or_else(|| {
+            codex_pool
+                .then(|| {
+                    item.get("supports_reasoning_summary_parameter")
+                        .and_then(Value::as_bool)
+                })
+                .flatten()
+        });
         let parameters = item
             .get("supported_parameters")
             .and_then(Value::as_array)
@@ -163,7 +238,10 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
             ),
             (
                 "reasoning_levels".to_owned(),
-                declared_source(!reasoning_levels.is_empty()),
+                declared_source(
+                    !reasoning_levels.is_empty()
+                        || (codex_pool && supports_reasoning == Some(false)),
+                ),
             ),
             ("input_modalities".to_owned(), input_source),
             ("output_modalities".to_owned(), output_source),
@@ -180,6 +258,8 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
         ]);
         if context > 0 && total_context == 0 {
             capability_sources.get_mut("context_window").unwrap()["input_only"] = true.into();
+        } else if context > 0 && codex_catalog.is_some() {
+            capability_sources.insert("context_window".into(), source("catalog"));
         }
         capability_sources.extend(extra_sources);
         let mut entry = json!({
@@ -200,6 +280,28 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
         });
         if !capabilities.is_empty() {
             entry["capabilities"] = Value::Object(capabilities);
+        }
+        if codex_pool {
+            let maximum = positive_int(item.get("max_context_window"));
+            if maximum > 0 {
+                entry["codex_max_context_window"] = maximum.into();
+            }
+            let declared_priority = item
+                .get("service_tiers")
+                .and_then(Value::as_array)
+                .map(|tiers| {
+                    tiers
+                        .iter()
+                        .any(|tier| tier == "priority" || tier["id"] == "priority")
+                })
+                .or_else(|| {
+                    item.get("additional_speed_tiers")
+                        .and_then(Value::as_array)
+                        .map(|_| false)
+                });
+            if let Some(priority) = declared_priority {
+                entry["codex_priority"] = priority.into();
+            }
         }
         result.push(entry);
     }

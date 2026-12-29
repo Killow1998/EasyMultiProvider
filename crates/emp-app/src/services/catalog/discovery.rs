@@ -254,6 +254,15 @@ fn discover_provider_models(
             Vec::new()
         };
         let transport = &state.backend.transport;
+        let codex_client_version = (provider["cpa"] == "codex")
+            .then(|| {
+                state
+                    .backend
+                    .integration
+                    .inventory
+                    .observe_selected_version()
+            })
+            .flatten();
         transport
             .runtime
             .block_on(discover_models(
@@ -261,6 +270,7 @@ fn discover_provider_models(
                 fields,
                 &vertex_models,
                 &registry,
+                codex_client_version.as_deref(),
             ))
             .map_err(DiscoveryError::Upstream)?
     };

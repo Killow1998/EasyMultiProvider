@@ -242,8 +242,8 @@ fn prepare_external_request(
     let preserve_summary = supported && responses_capable && policy != SummaryPolicy::Hide;
 
     let mut request_model = model.clone();
-    if let Some(reference) = pool_model {
-        emp_codex::merged_catalog::pool::resolve(&mut request_model, reference);
+    if route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex") {
+        emp_codex::merged_catalog::pool::resolve(&mut request_model, pool_model);
     }
     request_model.insert("_emp_flexible_output_limit".into(), Value::Bool(true));
     request_model.insert(

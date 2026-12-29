@@ -25,6 +25,7 @@ const LIST_FIELDS: [&str; 4] = [
     "output_modalities",
     "supported_protocols",
 ];
+const CODEX_POOL_FIELDS: [&str; 2] = ["codex_max_context_window", "codex_priority"];
 const NESTED_FIELDS: [&str; 6] = [
     "streaming",
     "structured_tools",
@@ -185,6 +186,14 @@ fn refresh_configured_models(
 }
 
 fn merge_existing(existing: &mut Value, item: &Value, observed_at: &str) {
+    let model = existing.as_object_mut().expect("configured model");
+    for field in CODEX_POOL_FIELDS {
+        if let Some(value) = item.get(field) {
+            model.insert(field.into(), value.clone());
+        } else {
+            model.remove(field);
+        }
+    }
     if existing["image_input"]["source"] != "observed"
         && let Some(image_input) = advertised_image_input(item)
     {
@@ -302,6 +311,11 @@ pub fn build_new_model(item: &Value, provider: &str, observed_at: &str) -> Value
     });
     if let Some(efforts) = item.get("catalog_efforts") {
         model["catalog_efforts"] = efforts.clone();
+    }
+    for field in CODEX_POOL_FIELDS {
+        if let Some(value) = item.get(field) {
+            model[field] = value.clone();
+        }
     }
     if let Some(image_input) = advertised_image_input(item) {
         model["image_input"] = image_input;
