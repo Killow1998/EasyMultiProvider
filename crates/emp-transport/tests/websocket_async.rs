@@ -1,17 +1,21 @@
-use emp_transport::{AsyncClientWebSocket, WebSocketEvent, websocket_accept};
+use emp_transport::{AsyncClientWebSocket, WebSocketEvent, WebSocketHandshake, websocket_accept};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn handshake(stream: &mut (impl Read + Write), extensions: &str) {
+fn request_head(stream: &mut impl Read) -> String {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0u8; 1];
         stream.read_exact(&mut byte).unwrap();
         head.push(byte[0]);
     }
-    let head = String::from_utf8(head).unwrap();
+    String::from_utf8(head).unwrap()
+}
+
+fn handshake(stream: &mut (impl Read + Write), extensions: &str) {
+    let head = request_head(stream);
     let key = head
         .lines()
         .find_map(|line| {
@@ -23,6 +27,84 @@ fn handshake(stream: &mut (impl Read + Write), extensions: &str) {
     let accept = websocket_accept(key).unwrap();
     write!(stream,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{extensions}\r\n").unwrap();
     stream.flush().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_connect_rejection_is_not_an_upstream_upgrade_rejection() {
+    for proxied in [true, false] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut stream = emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                Duration::from_secs(5),
+            ))
+            .io(stream);
+            let head = request_head(&mut stream);
+            if proxied {
+                assert!(head.starts_with("CONNECT private-upstream.invalid:443 HTTP/1.1\r\n"));
+                assert!(
+                    head.contains("Proxy-Authorization: Basic cHJveHktdXNlcjpwcm94eS1zZWNyZXQ=")
+                );
+                assert!(!head.contains("target-secret"));
+            } else {
+                assert!(head.starts_with("GET /private-path HTTP/1.1\r\n"));
+                assert!(head.contains("Bearer target-secret"));
+            }
+            write!(
+                stream,
+                "HTTP/1.1 404 private-reason\r\nX-Test: private-response-header\r\n\r\n"
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let url = if proxied {
+            "wss://private-upstream.invalid/private-path".to_owned()
+        } else {
+            format!("ws://{address}/private-path")
+        };
+        let proxy = proxied.then(|| format!("http://proxy-user:proxy-secret@{address}"));
+        let mut observation = WebSocketHandshake::default();
+        let result = AsyncClientWebSocket::connect_with_proxy_observed(
+            &url,
+            &std::collections::BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer target-secret".into(),
+            )]),
+            Duration::from_secs(5),
+            proxy.as_deref(),
+            &mut observation,
+        )
+        .await;
+        let error = result.err().expect("HTTP rejection");
+        assert_eq!(error.status(), 404);
+        assert_eq!(error.is_upgrade_rejection(), !proxied);
+        let facts = serde_json::to_value(&observation).unwrap();
+        let (stage, tcp) = if proxied {
+            ("proxy_connect", "proxy_tcp_ms")
+        } else {
+            ("upgrade", "tcp_ms")
+        };
+        assert_eq!(facts["failed_stage"], stage);
+        assert_eq!(facts["failure_kind"], "http_rejected");
+        assert_eq!(facts["failure_http_status"], 404);
+        assert!(facts[tcp].is_u64(), "{facts}");
+        assert!(facts[format!("{stage}_ms")].is_u64(), "{facts}");
+        assert!(facts["tls_ms"].is_null());
+        assert_eq!(facts["upgrade_ms"].is_null(), proxied);
+        let diagnostics = format!("{facts} {error:?} {error}");
+        for private in [
+            address.to_string().as_str(),
+            "proxy-user",
+            "proxy-secret",
+            "target-secret",
+            "private-",
+        ] {
+            assert!(!diagnostics.contains(private));
+        }
+        peer.join().unwrap();
+    }
 }
 
 fn write_server_frame(stream: &mut impl Write, first: u8, payload: &[u8]) {

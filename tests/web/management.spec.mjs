@@ -285,7 +285,7 @@ test('Adding a service preserves a concurrent preference change but cannot repla
   await expect(dialog(other).locator('#modal_status')).not.toBeEmpty();
   expect((await emp.config()).providers).toEqual(saved.providers);
   await emp.json('/api/providers/discover', { provider: 'openai-cpa', cache_refresh: true });
-  expect(upstream.requests.findLast(request => request.path === '/v1/models')?.authorization).toBe('Bearer first-key');
+  expect(upstream.requests.findLast(request => new URL(request.path, upstream.url).pathname === '/v1/models')?.authorization).toBe('Bearer first-key');
 });
 
 test('SYNC16c OpenAI CPA routes model calls without a quota endpoint', async ({ page, emp, upstream }) => {

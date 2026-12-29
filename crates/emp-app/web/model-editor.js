@@ -1,15 +1,19 @@
-function codexPoolPreview(model, profile) {
+function codexPoolPreview(model, profile = {}) {
   const explicit = field => ['advertised','observed'].includes(model.capability_sources?.[field]?.source);
   const preview = {...model, capability_sources:{...model.capability_sources}};
   if (profile.context_window) {
     const maximum = profile.max_context_window || profile.context_window;
-    preview.max_context_window = explicit('context_window') && model.context_window ? Math.min(model.context_window, maximum) : maximum;
+    const advertised = explicit('context_window') && model.context_window;
+    preview.max_context_window = Math.min(maximum, model.codex_max_context_window || advertised || maximum);
     preview.default_context_window = Math.min(profile.context_window, preview.max_context_window);
     preview.context_window = Math.min(model.codex_context_window || preview.default_context_window, preview.max_context_window);
+  } else if (model.codex_max_context_window > 0) {
+    preview.max_context_window = model.codex_max_context_window;
+    preview.context_window = Math.min(model.codex_context_window || model.context_window || preview.max_context_window, preview.max_context_window);
   }
-  if (explicit('supports_reasoning') && model.supports_reasoning === false) {
+  if (model.supports_reasoning === false && (explicit('supports_reasoning') || model.capability_sources?.supports_reasoning?.source === 'manual')) {
     preview.reasoning_levels = [];
-  } else if ((!explicit('reasoning_levels') || !model.reasoning_levels?.length) && profile.reasoning_levels.length) {
+  } else if ((!explicit('reasoning_levels') || !model.reasoning_levels?.length) && profile.reasoning_levels?.length) {
     preview.reasoning_levels = profile.reasoning_levels;
     preview.capability_sources.reasoning_levels = {source:'official'};
   }
@@ -26,6 +30,7 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
   let modalReasoningSupport = null;
   let modalReasoningSummarySupport = null;
   let poolProfile;
+  let poolFast;
   let editingModelId = '';
   let modalityEvidence, imageEvidence, inspected, draftRoute;
   let modalModalitiesSource;
@@ -188,11 +193,12 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
     if (upstream) upstream.placeholder = localClaude ? tr("models.enter_a_claude_code_model_alias_or_full_id") : tr("models.for_example_glm");
     const id = route.slice((provider?.id.length || 0) + 1);
     const profile = provider?.cpa === 'codex' ? state.codex_pool_models?.[id] : null;
+    const model = state.models.find(item => item.id === route) || {};
+    poolFast = provider?.cpa === 'codex' && (model.codex_priority ?? profile?.fast);
     const input = $('modal_model_context');
     poolProfile = null;
     input.placeholder = '';
     if (profile?.reasoning_levels?.length || profile?.context_window) {
-      const model = state.models.find(item => item.id === route) || {};
       const preview = codexPoolPreview(model, profile);
       poolProfile = {...profile, context_window:preview.default_context_window, max_context_window:preview.max_context_window};
       if (profile.context_window) {
@@ -223,11 +229,14 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
       const maximum = poolProfile.max_context_window || poolProfile.context_window;
       const labels = [tr('models.catalog_limit')+compactContext(maximum), tr('models.default')+compactContext(poolProfile.context_window)];
       labels.push(tr('models.codex_uses', {context:compactContext(contextHelp.budget(preview,value,options)?.usable || 0)}));
-      if (poolProfile.fast) labels.push('Fast');
+      if (poolFast) labels.push('Fast');
       const hint = $('modal_model_context_evidence');
       hint.hidden = false;
       hint.textContent = labels.join(' · ');
-    } else showEvidence($('modal_model_context_evidence'), {text:tr(value ? (source.input_only ? 'models.upstream_input_limit' : 'models.upstream_context') : 'models.context_unknown'), evidence:source});
+    } else {
+      const contextLabel = tr(value ? (source.input_only ? 'models.upstream_input_limit' : 'models.upstream_context') : 'models.context_unknown');
+      showEvidence($('modal_model_context_evidence'), {text:poolFast ? contextLabel + ' · Fast' : contextLabel, evidence:source});
+    }
     $('modal_model_context_usable').textContent = !poolProfile?.context_window && value ? tr('models.codex_uses', {context:compactContext(contextHelp.budget(preview,value,options)?.usable || 0)}) : '';
     const button = $('modal_model_context_help');
     if (button) { button.dataset.shadowHelp = contextHelp.describe(preview,value,options); button.setAttribute('aria-label',tr('models.context_compression_details')); }
@@ -284,6 +293,7 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
     const id = prefix + upstream;
     const previous = candidate.models.find(m => m.id === editingModelId);
     const sameRoute = previous?.id === id;
+    const discovered = inspected || getState().models.find(item => item.id === id);
     const contextSource = $('modal_model_context').dataset.source;
     const outputSource = $('modal_model_output').dataset.source;
     const contextWindow = Number($('modal_model_context').value) || 0;
@@ -310,6 +320,8 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
       ...(sameRoute ? previous : {}), id, provider, upstream_id:upstream,
       display_name:previous?.display_name || upstream, description:previous?.description || '',
       family_id:previous?.family_id || '', supports_reasoning:support,
+      ...(typeof discovered?.codex_priority === 'boolean' ? {codex_priority:discovered.codex_priority} : {}),
+      ...(discovered?.codex_max_context_window > 0 ? {codex_max_context_window:discovered.codex_max_context_window} : {}),
       supports_reasoning_summaries:summarySupport, reasoning_levels:levels,
       context_window:contextWindow,
       ...(Number(inspected?.max_input_tokens ?? inspected?.input_token_limit) > 0

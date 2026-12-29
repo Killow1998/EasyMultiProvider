@@ -99,22 +99,53 @@ fn observe_with_path(path: &Path, inherited_path: Option<OsString>) -> Value {
         Ok(prepared) => prepared,
         Err(error) => return failed(trust_failure(error)),
     };
-    let mut observation =
-        probe(&prepared, path, inherited_path).unwrap_or_else(|_| failed("probe_io"));
+    let mut observation = probe(&prepared, path, inherited_path, Probe::Version)
+        .unwrap_or_else(|_| failed("probe_io"));
     observation["launch_source"] = json!("original");
     observation
+}
+
+pub(super) fn bundled_models(path: &Path, inherited_path: Option<OsString>) -> Option<Value> {
+    let prepared = crate::PreparedExecutable::prepare(path).ok()?;
+    let result = probe(&prepared, path, inherited_path, Probe::BundledModels).ok()?;
+    result["models"].is_array().then_some(result)
+}
+
+enum Probe {
+    Version,
+    BundledModels,
 }
 
 fn probe(
     prepared: &crate::PreparedExecutable,
     selector: &Path,
     inherited_path: Option<OsString>,
+    kind: Probe,
 ) -> std::io::Result<Value> {
     let launch_directory = super::launcher::launcher_directory(selector);
     let probe_home = tempfile::tempdir()?;
     let mut output = tempfile::tempfile_in(probe_home.path())?;
     let errors = tempfile::tempfile_in(probe_home.path())?;
     let mut command = Command::new(prepared.path());
+    let output_limit = match kind {
+        Probe::Version => {
+            command.arg("--version");
+            2 * 1024 * 1024
+        }
+        Probe::BundledModels => {
+            command
+                .args(["debug", "models", "--bundled"])
+                .env_clear()
+                .current_dir(probe_home.path())
+                .env("HOME", probe_home.path())
+                .env("USERPROFILE", probe_home.path())
+                .env("PATH", "");
+            if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+                command.env("SYSTEMROOT", system_root);
+            }
+            4 * 1024 * 1024
+        }
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -140,7 +171,6 @@ fn probe(
     }
     let mut child = match command
         .env("CODEX_HOME", probe_home.path())
-        .arg("--version")
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(errors.try_clone()?)
@@ -161,7 +191,7 @@ fn probe(
             }
             let failure = if Instant::now() >= deadline {
                 Some("probe_timeout")
-            } else if output.metadata()?.len() > 2 * 1024 * 1024
+            } else if output.metadata()?.len() > output_limit
                 || errors.metadata()?.len() > 32 * 1024
             {
                 Some("probe_output_limit")
@@ -204,8 +234,14 @@ fn probe(
     }
     output.seek(SeekFrom::Start(0))?;
     let mut stdout = Vec::new();
-    output.take(2 * 1024 * 1024).read_to_end(&mut stdout)?;
-    Ok(classify(&String::from_utf8_lossy(&stdout)))
+    output.take(output_limit + 1).read_to_end(&mut stdout)?;
+    if stdout.len() as u64 > output_limit {
+        return Ok(failed("probe_output_limit"));
+    }
+    Ok(match kind {
+        Probe::Version => classify(&String::from_utf8_lossy(&stdout)),
+        Probe::BundledModels => serde_json::from_slice(&stdout).unwrap_or(Value::Null),
+    })
 }
 
 #[cfg(test)]

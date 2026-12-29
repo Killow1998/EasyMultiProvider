@@ -55,11 +55,12 @@ Enter the CPA Base URL and service key, select **Responses** or **Chat Completio
 and update the model list. A compatible quota observer adds 5h/7d quota and trends
 for the pool and its accounts. [CPA observer contract](usage-accounting.md#cpa-operator-integration)
 
-Show a pool model with the same upstream ID as a model in your local Codex
-catalog and EMP follows its context window, reasoning levels and speed options
-automatically. This also applies to existing pool models. To change the window,
-edit the model; clear the field to follow Codex again. The pool decides whether
-it can serve a requested tier.
+If the pool omits model options, EMP matches the upstream ID against local
+subscription catalogs, then the catalog bundled with the installed Codex.
+This works with an EMP Local Key even without a ChatGPT subscription.
+Update the model list to pick up changes from the pool. In **Edit model**,
+set a context window within the supported range or clear it to follow Codex.
+Selecting **Fast** requests priority; the pool decides whether it can serve that tier.
 
 With Responses, EMP tries WebSocket on the first real Codex WebSocket request.
 If the pool accepts the previous response ID, later turns and tool results send
@@ -423,6 +424,8 @@ If using TUN mode, confirm that the proxy software started its TUN interface suc
 with the permissions it requires. System proxy exceptions and TUN routing rules are separate.
 For failed HTTP calls, diagnostics distinguish unavailable proxies, DNS failures, TLS
 failures and connection timeouts, with guidance for the corresponding settings.
+For a WebSocket 502, check whether the connection failed while opening the proxy
+tunnel or negotiating TLS, or the service returned 502 during the upgrade.
 
 ### Where to look
 

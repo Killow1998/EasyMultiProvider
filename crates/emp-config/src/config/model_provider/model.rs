@@ -125,6 +125,16 @@ pub fn normalize_model(raw: &Value) -> ConfigResult<Value> {
             .ok_or_else(|| ConfigError::new("invalid model.codex_context_window"))?;
         model["codex_context_window"] = window.into();
     }
+    if let Some(priority) = raw.get("codex_priority").and_then(Value::as_bool) {
+        model["codex_priority"] = priority.into();
+    }
+    if let Some(maximum) = raw
+        .get("codex_max_context_window")
+        .and_then(Value::as_i64)
+        .filter(|window| (1..=MAX_CONTEXT_WINDOW).contains(window))
+    {
+        model["codex_max_context_window"] = maximum.into();
+    }
     if let Some(efforts) = raw.get("catalog_efforts") {
         let efforts = strict_reasoning_levels(Some(efforts))?;
         if !efforts.is_empty() {

@@ -547,7 +547,20 @@ async function load() {
       void feedback.visit();
       managementEvents.start();
       void checkUpdateHint();
-      if (quotaStateTimer === null) quotaStateTimer = setInterval(() => { refreshResetCountdowns(); moduleBackgrounds.refresh(); if (document.visibilityState === 'visible') void moduleSettings.checkHint(); if (!managementEvents.connected()) { requestQuotaSync(); void integrationUpdated(); } }, 60 * 1000);
+      if (quotaStateTimer === null) {
+        quotaStateTimer = setInterval(() => {
+          refreshResetCountdowns();
+          moduleBackgrounds.refresh();
+          if (document.visibilityState === 'visible') {
+            void checkUpdateHint();
+            void moduleSettings.checkHint();
+          }
+          if (!managementEvents.connected()) {
+            requestQuotaSync();
+            void integrationUpdated();
+          }
+        }, 60 * 1000);
+      }
     } catch (error) { renderError = error; }
     await integration;
     if (renderError) { reportWebClientPhase('window_error', 'failed', renderError); throw renderError; }

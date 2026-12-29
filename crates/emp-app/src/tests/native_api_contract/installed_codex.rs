@@ -396,17 +396,28 @@ fn native_upstream(listener: TcpListener, first: mpsc::Sender<()>, cancel: bool)
     socket.flush().unwrap();
     let mut io = Deadline::after(test_timeout(Duration::from_secs(15))).io(&socket);
     let mut ws = WebSocketConnection::new(&mut io);
-    let warmup = upstream_websocket_request(
+    let first_request = upstream_websocket_request(
         &mut ws,
         &Deadline::after(test_timeout(Duration::from_secs(15))),
     );
-    assert_eq!(warmup["generate"], false);
-    ws.send_json(&json!({"type":"response.completed","response":{"id":"resp_codex_warmup","status":"completed","output":[]}})).unwrap();
-    let initial = upstream_websocket_request(
-        &mut ws,
-        &Deadline::after(test_timeout(Duration::from_secs(15))),
+    let initial = if first_request["generate"] == false {
+        ws.send_json(&json!({"type":"response.completed","response":{"id":"resp_codex_warmup","status":"completed","output":[]}})).unwrap();
+        let initial = upstream_websocket_request(
+            &mut ws,
+            &Deadline::after(test_timeout(Duration::from_secs(15))),
+        );
+        assert_eq!(initial["previous_response_id"], "resp_codex_warmup");
+        initial
+    } else {
+        assert!(first_request["previous_response_id"].is_null());
+        first_request
+    };
+    assert_eq!(initial["type"], "response.create");
+    assert!(
+        initial["input"]
+            .to_string()
+            .contains("first fixture message")
     );
-    assert_eq!(initial["previous_response_id"], "resp_codex_warmup");
     ws.send_json(&json!({"type":"response.created","response":{"id":"resp_codex_first","status":"in_progress","output":[]}})).unwrap();
     for event in partial() {
         ws.send_json(&event).unwrap();

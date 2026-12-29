@@ -145,6 +145,87 @@ fn local_and_upstream_websocket_errors_have_distinct_receipts_and_preserve_upstr
     );
 }
 
+#[test]
+fn handshake_transport_failure_and_upstream_502_have_distinct_origins() {
+    let code = "websocket_connection_failed";
+    for (respond_with_502, origin, list, cause) in [
+        (false, "transport", "diagnostics", "network"),
+        (true, "upstream", "problems", "unexpected"),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let mut stream = accept_fixture_connection(&listener).unwrap();
+            let head = read_request_head(&mut stream).unwrap();
+            let request = parse_request(&head.head).unwrap();
+            assert_eq!(request.header("Upgrade"), Some("websocket"));
+            if respond_with_502 {
+                stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+
+        let (root, server) = native_alias_server(&base_url);
+        let session = session_header(&server);
+        let enabled = post(
+            &server,
+            "/api/feedback",
+            br#"{"action":"set_enabled","enabled":true}"#,
+            &[&session],
+        );
+        assert!(enabled.starts_with("HTTP/1.1 200"), "{enabled}");
+        let mut client = connect(&server);
+        client
+            .send_json(&json!({"type":"response.create","model":"native/alias","input":"fixture"}))
+            .unwrap();
+        let error = event(&mut client, "error");
+        assert_eq!(error["status"], 502);
+        assert_eq!(error["error"]["code"], code);
+        assert_eq!(error["error"]["origin"], origin);
+        client.close();
+        peer.join().unwrap();
+
+        let calls = recorded_calls(&server, &session);
+        let call = &calls["records"][0];
+        assert_eq!(call["error_origin"], origin);
+        assert_eq!(call["error_code"], code);
+        let recent = post(
+            &server,
+            "/api/feedback",
+            br#"{"action":"recent"}"#,
+            &[&session],
+        );
+        assert!(recent.starts_with("HTTP/1.1 200"), "{recent}");
+        let feedback: Value = serde_json::from_slice(response_parts(&recent).1).unwrap();
+        assert!(
+            feedback[list].as_array().unwrap().iter().any(|entry| {
+                entry["summary"]["operation"] == "responses"
+                    && entry["summary"]["cause"] == cause
+                    && entry["summary"]["status"] == 502
+            }),
+            "{feedback}"
+        );
+        server.shutdown().unwrap();
+        let journal = crate::tests::internal_events_contract::final_journal(root.path());
+        let error = journal
+            .iter()
+            .find(|record| {
+                record["event"] == "response_error" && record["fields"]["error_code"] == code
+            })
+            .unwrap();
+        assert_eq!(error["fields"]["error_origin"], origin);
+        let handshake = journal
+            .iter()
+            .filter(|record| record["event"] == "request_finished")
+            .map(|record| &record["fields"]["native_continuation"])
+            .find(|facts| facts["upstream_handshake"].is_object())
+            .unwrap();
+        assert_eq!(handshake["connect_attempts"], 1);
+    }
+}
+
 fn check_error_receipts(upstream_error: Value, code: &str, reason: &str, summary: &str) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());

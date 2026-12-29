@@ -17,7 +17,8 @@ pub(super) fn entry(
     reference: Option<&Value>,
 ) -> Value {
     let mut resolved;
-    let model = if let Some(reference) = reference {
+    let codex_pool = provider["cpa"] == "codex";
+    let model = if codex_pool {
         resolved = model.clone();
         super::pool::resolve(
             resolved.as_object_mut().expect("configured model"),
@@ -171,7 +172,8 @@ pub(super) fn entry(
     let context = integer(model.get("context_window")).min(100_000_000);
     if context != 0 {
         entry["context_window"] = json!(context);
-        entry["max_context_window"] = json!(context);
+        entry["max_context_window"] =
+            json!(model["max_context_window"].as_i64().unwrap_or(context));
         entry["auto_compact_token_limit"] = json!(context * 4 / 5);
         entry["effective_context_window_percent"] = model
             .get("effective_context_window_percent")
@@ -185,6 +187,9 @@ pub(super) fn entry(
     }
     if let Some(reference) = reference {
         super::pool::apply(&mut entry, model, reference);
+    }
+    if codex_pool {
+        super::pool::apply_service_tiers(&mut entry, model, reference);
     }
     entry["display_name"] = json!(display_name(&entry, &json!({}), true, ""));
     entry["description"] = json!(description_with_context(&entry, &json!({}), true));

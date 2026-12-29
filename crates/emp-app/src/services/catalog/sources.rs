@@ -3,6 +3,7 @@ use crate::services::accounts::{credentials_from, native_auth_document, regular_
 use emp_codex::merged_catalog::CatalogOrigin;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn plan_key(plan: &Value) -> Option<String> {
     let key = plan
@@ -70,6 +71,7 @@ pub(crate) struct CatalogSources {
     duplicates: BTreeMap<String, String>,
     native_is_local_key: bool,
     registry: emp_state::official_registry::RegistrySource,
+    bundled: Option<Arc<Value>>,
 }
 
 impl CatalogSources {
@@ -124,12 +126,20 @@ impl CatalogSources {
         let native_is_local_key = native_auth
             .as_ref()
             .is_some_and(emp_codex::configuration::local_auth::is_local);
+        let bundled = config["providers"]
+            .as_array()
+            .expect("normalized providers")
+            .iter()
+            .any(|provider| provider["cpa"] == "codex" && provider["enabled"] != false)
+            .then(|| state.backend.integration.inventory.bundled_models())
+            .flatten();
         Self {
             native,
             accounts,
             duplicates,
             native_is_local_key,
             registry: state.backend.configuration.official_models,
+            bundled,
         }
     }
 
@@ -144,6 +154,7 @@ impl CatalogSources {
             &self.accounts,
             &self.duplicates,
             self.registry,
+            self.bundled.as_deref(),
             origins,
         );
         if self.native_is_local_key {
@@ -191,6 +202,7 @@ impl CatalogSources {
             &self.duplicates,
             self.native_is_local_key,
             self.registry,
+            self.bundled.as_deref(),
         );
         public
             .as_object_mut()

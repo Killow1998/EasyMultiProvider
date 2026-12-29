@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const FIRST_MAINTAINED_SERIES: u64 = 176;
@@ -36,6 +36,7 @@ impl Cached {
 struct SelectedHelper {
     path: PathBuf,
     version: String,
+    bundled_models: OnceLock<Option<Arc<Value>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +217,7 @@ impl RuntimeInventory {
                         .as_str()
                         .expect("observed version")
                         .to_owned(),
+                    bundled_models: OnceLock::new(),
                 })
             },
         );
@@ -288,6 +290,26 @@ impl RuntimeInventory {
     pub fn selected_trusted_version(&self) -> Option<String> {
         let cached = self.cache.lock().ok()?.clone()?;
         Some(cached.helper().ok()?.version.clone())
+    }
+
+    pub fn bundled_models(&self) -> Option<Arc<Value>> {
+        let bundled = |helper: &SelectedHelper| {
+            helper
+                .bundled_models
+                .get_or_init(|| {
+                    version::bundled_models(&helper.path, self.path_var.clone()).map(Arc::new)
+                })
+                .clone()
+        };
+        let cache = self.cache.lock().ok()?.clone();
+        if let Some(cached) = &cache
+            && let Ok(helper) = cached.helper()
+        {
+            return bundled(helper);
+        }
+        let refresh = cache.is_some_and(|cached| cached.helper.is_ok());
+        let snapshot = self.snapshot_requested(refresh, Instant::now());
+        bundled(snapshot.helper().ok()?)
     }
 }
 

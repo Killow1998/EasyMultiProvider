@@ -1,6 +1,6 @@
 //! Credential-free model and family controls for the management UI.
 use crate::merged_catalog::{
-    build_catalog_with_registry, family_identity, pool, strip_context_prefix, usable_context,
+    build_catalog_with_origins, family_identity, pool, strip_context_prefix, usable_context,
 };
 use emp_state::official_registry::RegistrySource;
 use serde_json::{Value, json};
@@ -44,9 +44,20 @@ pub fn model_views(
     duplicates: &BTreeMap<String, String>,
     native_is_local_key: bool,
     registry: RegistrySource,
+    bundled: Option<&Value>,
 ) -> Value {
-    let mut catalog =
-        build_catalog_with_registry(config, native, account_catalogs, duplicates, registry);
+    let build = |config| {
+        build_catalog_with_origins(
+            config,
+            native,
+            account_catalogs,
+            duplicates,
+            registry,
+            bundled,
+            None,
+        )
+    };
+    let mut catalog = build(config);
     if native_is_local_key {
         crate::merged_catalog::hide_native_models(&mut catalog, native);
     }
@@ -54,16 +65,10 @@ pub fn model_views(
     baseline_config["catalog_presentations"] = json!({});
     baseline_config["catalog_family_presentations"] = json!({});
     baseline_config["ultra_reasoning_efforts"] = json!({});
-    let baseline = build_catalog_with_registry(
-        &baseline_config,
-        native,
-        account_catalogs,
-        duplicates,
-        registry,
-    );
+    let baseline = build(&baseline_config);
     let models = catalog_models(config, native, &catalog, &baseline);
     let families = catalog_families(config, &models);
-    let profiles = pool::references(config, native, account_catalogs)
+    let profiles = pool::references(config, native, account_catalogs, bundled)
         .into_iter()
         .map(|(id, model)| (id, pool::options(model)))
         .collect::<BTreeMap<_, _>>();

@@ -85,6 +85,7 @@ pub async fn discover_models(
     provider: &Map<String, Value>,
     vertex_models: &[emp_domain::model_metadata::ModelMetadata],
     official_models: &OfficialModels,
+    codex_client_version: Option<&str>,
 ) -> Result<Vec<Value>, RouterError> {
     if provider.contains_key("vertex") {
         return vertex::discover(client, provider, vertex_models, official_models).await;
@@ -111,7 +112,13 @@ pub async fn discover_models(
     if is_native_gemini {
         return discover_gemini_models(client, provider, official_models).await;
     }
-    discover_generic_models(client, provider, official_models).await
+    generic::discover_generic_models_for_client(
+        client,
+        provider,
+        official_models,
+        codex_client_version,
+    )
+    .await
 }
 
 pub(crate) fn python_json_error_message(input: &[u8], error: &serde_json::Error) -> String {
@@ -282,11 +289,15 @@ fn model_id(value: Option<&Value>) -> Option<String> {
     if let Some(stripped) = value.strip_prefix("models/") {
         value = stripped.to_owned();
     }
-    (!value.is_empty()
+    valid_model_id(&value).then_some(value)
+}
+
+fn valid_model_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_DISCOVERY_FIELD_BYTES
         && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b':' | b'-' | b'@')
-        }))
-    .then_some(value)
+        })
 }
 
 fn model_text(value: Option<&Value>, fallback: &str) -> Result<String, RouterError> {

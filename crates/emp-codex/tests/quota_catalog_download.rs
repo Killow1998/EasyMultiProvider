@@ -281,6 +281,7 @@ os.execv({binary}, [{binary}, *sys.argv[1:]])
     );
     assert!(
         paths.iter().all(|path| path == "/backend-api/wham/usage"
+            || path == "/backend-api/wham/statsig/bootstrap"
             || path.ends_with("/accounts/check")
             || path.ends_with("/rate-limit-reset-credits")
             || path.ends_with("/rate-limit-reset-credits/consume")

@@ -373,6 +373,7 @@ async fn discovery_requests_carry_auth_headers_and_follow_pagination() {
         anthropic_provider.as_object().expect("Anthropic provider"),
         &[],
         &emp_config::official_registry::bundled_snapshot(),
+        None,
     )
     .await
     .expect("Anthropic discovery");

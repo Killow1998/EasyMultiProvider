@@ -2,19 +2,17 @@ use super::{array, text};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-pub fn find(catalog: &mut Value, slug: &str) -> Option<Value> {
-    catalog
-        .get_mut("models")?
-        .as_array_mut()?
-        .iter_mut()
+pub fn find<'a>(catalog: &'a Value, slug: &str) -> Option<&'a Value> {
+    array(catalog.get("models"))
+        .iter()
         .find(|model| model["slug"] == slug && model["supported_in_api"] != false)
-        .map(Value::take)
 }
 
 pub(crate) fn references<'a>(
     config: &Value,
     native: &'a Value,
     accounts: &'a BTreeMap<String, Value>,
+    bundled: Option<&'a Value>,
 ) -> BTreeMap<&'a str, &'a Value> {
     let mut models = BTreeMap::new();
     if array(config.get("providers"))
@@ -24,7 +22,7 @@ pub(crate) fn references<'a>(
         let others = array(config.get("accounts"))
             .iter()
             .filter_map(|account| accounts.get(text(account, "id")));
-        for source in std::iter::once(native).chain(others) {
+        for source in std::iter::once(native).chain(others).chain(bundled) {
             for model in array(source.get("models")) {
                 let slug = text(model, "slug");
                 if !slug.is_empty() && model["supported_in_api"] != false {
@@ -51,12 +49,16 @@ pub(crate) fn options(model: &Value) -> Value {
         "effective_context_window_percent": model.get("effective_context_window_percent"),
         "auto_compact_token_limit": model.get("auto_compact_token_limit"),
         "reasoning_levels": efforts(model),
-        "fast": array(model.get("additional_speed_tiers")).iter().any(|tier| tier == "fast")
-            || array(model.get("service_tiers")).iter().any(|tier| tier["id"] == "priority")
+        "fast": array(model.get("service_tiers")).iter().any(|tier| tier["id"] == "priority")
     })
 }
 
-pub fn resolve(model: &mut Map<String, Value>, reference: &Value) {
+pub fn resolve(model: &mut Map<String, Value>, reference: Option<&Value>) {
+    let reference = reference.unwrap_or(&Value::Null);
+    let reported_maximum = model
+        .get("codex_max_context_window")
+        .and_then(Value::as_u64)
+        .filter(|number| *number > 0);
     let evidence = model.get("capability_sources").unwrap_or(&Value::Null);
     let explicit = |field: &str| {
         matches!(
@@ -68,17 +70,18 @@ pub fn resolve(model: &mut Map<String, Value>, reference: &Value) {
         .get("context_window")
         .and_then(Value::as_u64)
         .filter(|n| *n > 0 && explicit("context_window"));
-    let disabled = explicit("supports_reasoning")
-        && model.get("supports_reasoning") == Some(&Value::Bool(false));
+    let disabled = model.get("supports_reasoning") == Some(&Value::Bool(false))
+        && (explicit("supports_reasoning") || evidence["supports_reasoning"]["source"] == "manual");
     let custom_levels =
         explicit("reasoning_levels") && !array(model.get("reasoning_levels")).is_empty();
+    let custom_context = model.get("codex_context_window").and_then(Value::as_u64);
     if let Some(window) = reference["context_window"].as_u64().filter(|n| *n > 0) {
         let maximum = reference["max_context_window"]
             .as_u64()
             .filter(|n| *n > 0)
             .unwrap_or(window);
-        let maximum = reported_window.map_or(maximum, |limit| limit.min(maximum));
-        let custom_context = model.get("codex_context_window").and_then(Value::as_u64);
+        let reported_limit = reported_maximum.or(reported_window);
+        let maximum = reported_limit.map_or(maximum, |limit| maximum.min(limit));
         let context = if let Some(requested) = custom_context {
             requested.min(maximum)
         } else {
@@ -89,7 +92,7 @@ pub fn resolve(model: &mut Map<String, Value>, reference: &Value) {
             .or_insert_with(|| json!({}));
         sources["context_window"] = if custom_context.is_some() {
             json!({"source":"manual"})
-        } else if reported_window == Some(context) {
+        } else if reported_limit == Some(context) {
             json!({"source":"advertised"})
         } else {
             json!({"source":"official"})
@@ -109,6 +112,13 @@ pub fn resolve(model: &mut Map<String, Value>, reference: &Value) {
                 reference["auto_compact_token_limit"].clone(),
             );
         }
+    } else if let Some(maximum) = reported_maximum {
+        let context = custom_context
+            .or_else(|| model.get("context_window").and_then(Value::as_u64))
+            .filter(|number| *number > 0)
+            .unwrap_or(maximum);
+        model.insert("context_window".into(), context.min(maximum).into());
+        model.insert("max_context_window".into(), maximum.into());
     }
     if disabled {
         model.insert("reasoning_levels".into(), json!([]));
@@ -119,13 +129,7 @@ pub fn resolve(model: &mut Map<String, Value>, reference: &Value) {
 }
 
 pub(super) fn apply(entry: &mut Value, model: &Value, reference: &Value) {
-    for key in ["service_tiers", "additional_speed_tiers"] {
-        if reference[key].is_array() {
-            entry[key] = reference[key].clone();
-        }
-    }
     if model["max_context_window"].is_number() {
-        entry["max_context_window"] = model["max_context_window"].clone();
         if model["auto_compact_token_limit"].is_number() {
             entry["auto_compact_token_limit"] = model["auto_compact_token_limit"].clone();
         } else {
@@ -164,4 +168,23 @@ pub(super) fn apply(entry: &mut Value, model: &Value, reference: &Value) {
             entry[key] = value.clone();
         }
     }
+}
+
+pub(super) fn apply_service_tiers(entry: &mut Value, model: &Value, reference: Option<&Value>) {
+    let reference = reference.unwrap_or(&Value::Null);
+    let mut tiers = array(reference.get("service_tiers")).to_vec();
+    let priority = tiers.iter().any(|tier| tier["id"] == "priority");
+    let fast = model["codex_priority"].as_bool().unwrap_or(priority);
+    if fast && !priority {
+        tiers.push(json!({"id":"priority","name":"Fast","description":"Faster responses"}));
+    } else if !fast {
+        tiers.retain(|tier| tier["id"] != "priority");
+    }
+    let mut speeds = array(reference.get("additional_speed_tiers")).to_vec();
+    speeds.retain(|tier| tier != "fast");
+    if fast {
+        speeds.push(json!("fast"));
+    }
+    entry["service_tiers"] = json!(tiers);
+    entry["additional_speed_tiers"] = json!(speeds);
 }

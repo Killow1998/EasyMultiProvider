@@ -14,6 +14,7 @@ mod tests;
 pub use client::{AsyncClientWebSocket, UploadReply, WebSocketUpload};
 pub use frame::WebSocketEvent;
 pub use local::LocalWebSocket;
+pub use network::WebSocketHandshake;
 pub use server::{WebSocketReader, WebSocketWriter, split_websocket};
 #[doc(hidden)]
 pub mod websocket_codec {
@@ -85,6 +86,7 @@ pub struct ClientWebSocketError {
     message: &'static str,
     upgrade_rejection: bool,
     io_kind: Option<std::io::ErrorKind>,
+    handshake_failure: Option<network::HandshakeFailure>,
 }
 impl ClientWebSocketError {
     #[doc(hidden)]
@@ -94,15 +96,23 @@ impl ClientWebSocketError {
             message,
             upgrade_rejection: false,
             io_kind: None,
+            handshake_failure: None,
         }
     }
     const fn upgrade_rejected(status: u16, message: &'static str) -> Self {
         Self {
-            status,
-            message,
             upgrade_rejection: true,
-            io_kind: None,
+            ..Self::new(status, message)
+                .with_handshake_failure(network::HandshakeFailure::HttpRejected)
         }
+    }
+    const fn with_handshake_failure(mut self, failure: network::HandshakeFailure) -> Self {
+        self.handshake_failure = Some(failure);
+        self
+    }
+
+    fn with_handshake_io(self, error: std::io::Error) -> Self {
+        self.with_handshake_failure(network::HandshakeFailure::from_io(&error))
     }
     pub const fn status(self) -> u16 {
         self.status

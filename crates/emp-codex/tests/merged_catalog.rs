@@ -72,6 +72,7 @@ fn aggregate_default_name_matches_the_selected_external_model_family() {
         &BTreeMap::new(),
         false,
         emp_state::official_registry::bundled_snapshot,
+        None,
     );
     let family = views["catalog_families"]
         .as_array()
@@ -192,6 +193,7 @@ fn ultra_override_preserves_the_harness_and_tracks_supported_subscription_effort
         &BTreeMap::new(),
         false,
         emp_state::official_registry::bundled_snapshot,
+        None,
     );
     for entry in views["catalog_models"].as_array().unwrap() {
         assert_eq!(
@@ -764,6 +766,7 @@ fn codex_pool_uses_the_exact_picker_profile_without_adding_subscription_routes()
 
     let model = &mut config["models"][0];
     model["codex_context_window"] = json!(500000);
+    model["codex_max_context_window"] = json!(451000);
     model["reasoning_levels"] = json!(["high"]);
     model["capability_sources"]["reasoning_levels"]["source"] = json!("advertised");
     let catalog = build(&config);
@@ -773,10 +776,57 @@ fn codex_pool_uses_the_exact_picker_profile_without_adding_subscription_routes()
         .iter()
         .find(|entry| entry["slug"] == "pool/test-pool")
         .unwrap();
-    assert_eq!(pool["context_window"], 500000);
+    assert_eq!(pool["context_window"], 451000);
+    assert_eq!(pool["max_context_window"], 451000);
     assert_eq!(
         pool["supported_reasoning_levels"].as_array().unwrap().len(),
         1
     );
     assert!(pool["multi_agent_reasoning_effort"].is_null());
+}
+
+#[test]
+fn bundled_codex_capabilities_only_apply_to_cpa_and_display_matches_request_tier() {
+    let bundled = json!({"models":[
+        {"slug":"exact","context_window":272000,"max_context_window":872000,
+            "service_tiers":[{"id":"priority","name":"Fast","description":"Faster"}]},
+        {"slug":"display-only","additional_speed_tiers":["fast"],"service_tiers":[]},
+    ]});
+    let config = json!({
+        "providers":[{"id":"pool","cpa":"codex"},{"id":"external"}],
+        "models":[
+            {"id":"pool/exact","provider":"pool","upstream_id":"exact"},
+            {"id":"pool/denied","provider":"pool","upstream_id":"exact","codex_priority":false},
+            {"id":"pool/display","provider":"pool","upstream_id":"display-only"},
+            {"id":"pool/unmatched","provider":"pool","upstream_id":"unmatched",
+                "context_window":300000,"codex_max_context_window":169900},
+            {"id":"external/exact","provider":"external","upstream_id":"exact"},
+        ]
+    });
+    let result = emp_codex::merged_catalog::build_catalog_with_origins(
+        &config,
+        &json!({"models":[]}),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        emp_state::official_registry::bundled_snapshot,
+        Some(&bundled),
+        None,
+    );
+    let rows = result["models"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    let entry = |slug: &str| rows.iter().find(|entry| entry["slug"] == slug).unwrap();
+    assert_eq!(entry("pool/exact")["context_window"], 272000);
+    assert_eq!(entry("pool/exact")["max_context_window"], 872000);
+    assert_eq!(entry("pool/unmatched")["context_window"], 169900);
+    assert_eq!(entry("pool/unmatched")["max_context_window"], 169900);
+    assert_eq!(entry("pool/exact")["service_tiers"][0]["id"], "priority");
+    assert_eq!(
+        entry("pool/exact")["additional_speed_tiers"],
+        json!(["fast"])
+    );
+    for route in ["pool/denied", "pool/display", "external/exact"] {
+        assert_eq!(entry(route)["service_tiers"], json!([]));
+        assert_eq!(entry(route)["additional_speed_tiers"], json!([]));
+    }
+    assert!(entry("external/exact").get("context_window").is_none());
 }

@@ -336,9 +336,7 @@ impl Feedback {
             _ => None,
         };
         let class = &event["error_class"];
-        let cause = if event["failure_reason"] == "upstream_disconnected"
-            || (event["error_code"] == "websocket_connection_failed" && status == Some(502))
-        {
+        let cause = if event["failure_reason"] == "upstream_disconnected" {
             Some(Cause::Network)
         } else {
             Cause::request(&event["error_origin"], class, status)

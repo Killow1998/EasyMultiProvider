@@ -1,14 +1,114 @@
+use crate::websocket::ClientWebSocketError;
+use serde::Serialize;
 use std::{
     future::Future,
     io,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::{Sleep, sleep},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::websocket) enum HandshakeStage {
+    Setup,
+    Tcp,
+    ProxyTcp,
+    ProxyTls,
+    ProxyConnect,
+    Tls,
+    Upgrade,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::websocket) enum HandshakeFailure {
+    Eof,
+    ConnectionReset,
+    ConnectionRefused,
+    BrokenPipe,
+    Timeout,
+    Dns,
+    Certificate,
+    TlsProtocol,
+    HttpRejected,
+    ProxyRejected,
+    InvalidHandshake,
+    OtherIo,
+}
+
+impl HandshakeFailure {
+    pub(in crate::websocket) fn from_io(error: &io::Error) -> Self {
+        if let Some(error) = error
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<rustls::Error>())
+        {
+            return match error {
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+                    Self::Certificate
+                }
+                _ => Self::TlsProtocol,
+            };
+        }
+        match error.kind() {
+            io::ErrorKind::UnexpectedEof => Self::Eof,
+            io::ErrorKind::ConnectionReset => Self::ConnectionReset,
+            io::ErrorKind::ConnectionRefused => Self::ConnectionRefused,
+            io::ErrorKind::BrokenPipe => Self::BrokenPipe,
+            io::ErrorKind::TimedOut => Self::Timeout,
+            _ => Self::OtherIo,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct WebSocketHandshake {
+    setup_ms: Option<u64>,
+    tcp_ms: Option<u64>,
+    proxy_tcp_ms: Option<u64>,
+    proxy_tls_ms: Option<u64>,
+    proxy_connect_ms: Option<u64>,
+    tls_ms: Option<u64>,
+    upgrade_ms: Option<u64>,
+    failed_stage: Option<HandshakeStage>,
+    failure_kind: Option<HandshakeFailure>,
+    failure_http_status: Option<u16>,
+}
+
+impl WebSocketHandshake {
+    pub(in crate::websocket) async fn measure<T>(
+        &mut self,
+        stage: HandshakeStage,
+        operation: impl Future<Output = Result<T, ClientWebSocketError>>,
+    ) -> Result<T, ClientWebSocketError> {
+        let started = Instant::now();
+        let result = operation.await;
+        let milliseconds = match stage {
+            HandshakeStage::Setup => &mut self.setup_ms,
+            HandshakeStage::Tcp => &mut self.tcp_ms,
+            HandshakeStage::ProxyTcp => &mut self.proxy_tcp_ms,
+            HandshakeStage::ProxyTls => &mut self.proxy_tls_ms,
+            HandshakeStage::ProxyConnect => &mut self.proxy_connect_ms,
+            HandshakeStage::Tls => &mut self.tls_ms,
+            HandshakeStage::Upgrade => &mut self.upgrade_ms,
+        };
+        *milliseconds = Some(started.elapsed().as_millis() as u64);
+        if let Err(error) = &result {
+            let kind = error
+                .handshake_failure
+                .unwrap_or(HandshakeFailure::InvalidHandshake);
+            self.failed_stage = Some(stage);
+            self.failure_kind = Some(kind);
+            self.failure_http_status =
+                (kind == HandshakeFailure::HttpRejected).then_some(error.status());
+        }
+        result
+    }
+}
 
 pub(in crate::websocket) struct HandshakeIo<S> {
     io: S,

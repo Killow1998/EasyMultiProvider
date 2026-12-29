@@ -175,6 +175,13 @@ HTTP fallback and generation-free prefill counts come from their event points.
 A matching route rejected before dispatch is not a reused connection. Legacy
 route observations with no reuse measurement now retain null instead of false.
 
+When a new upstream WebSocket connection is attempted, `upstream_handshake`
+records elapsed milliseconds for setup, direct or proxy TCP, proxy TLS, proxy
+CONNECT, target TLS and HTTP Upgrade. A null timing means that stage did not
+run. On failure, `failed_stage` and `failure_kind` identify where and how it
+failed. `failure_http_status` records an HTTP rejection of the upgrade only,
+not a proxy tunnel refusal or a locally generated 502.
+
 `downstream_decoded_bytes` is the received text message's UTF-8 length.
 `upstream_decoded_bytes_sent/received` and `upstream_encoded_bytes_sent/received`
 measure complete WebSocket text payloads before/after permessage-deflate.
