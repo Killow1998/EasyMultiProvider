@@ -67,7 +67,14 @@ fn check_idle_ping(after_notices: bool) {
     let journal = crate::tests::internal_events_contract::final_journal(directory.path());
     let receipts = receipts(&journal);
     assert_eq!(receipts.len(), 2);
+    let handshake = &receipts[0]["upstream_handshake"];
+    assert_eq!(receipts[0]["handshake_status"], 101);
+    assert!(handshake["tcp_ms"].is_u64(), "{handshake}");
+    assert!(handshake["upgrade_ms"].is_u64(), "{handshake}");
+    assert!(handshake["proxy_connect_ms"].is_null());
+    assert!(handshake["failed_stage"].is_null());
     assert_eq!(receipts[1]["connection_reused"], true);
+    assert!(receipts[1].get("upstream_handshake").is_none());
     assert_eq!(receipts[1]["has_prior"], true);
     let initial_bytes = receipts[0]["upstream_encoded_bytes_sent"].as_u64().unwrap();
     let delta_bytes = receipts[1]["upstream_encoded_bytes_sent"].as_u64().unwrap();
@@ -249,6 +256,22 @@ fn failed_upload_does_not_force_another_session_or_retry_to_http() {
         assert!(delta["upstream_encoded_bytes_sent"].as_u64().unwrap() < 4096);
         assert_private(&journal);
     }
+}
+
+#[test]
+fn idle_close_reaches_the_client_before_it_can_reuse_a_dead_prewarm() {
+    let upstream = Upstream::with_fault(1024 * 1024, Fault::IdleClose);
+    let (_directory, server, model) = server(&upstream, false);
+    let mut client = connect(&server, "idle-close");
+    let mut warm = small_request(&model, None, "window");
+    warm["generate"] = json!(false);
+    completed(turn(&mut client, &warm));
+    let frame = client
+        .poll_receive_text_with_timeout(test_timeout(Duration::from_secs(5)).duration())
+        .unwrap();
+    assert_eq!(frame, WebSocketPoll::Closed { code: Some(1012) });
+    client.close();
+    server.shutdown().unwrap();
 }
 
 #[test]

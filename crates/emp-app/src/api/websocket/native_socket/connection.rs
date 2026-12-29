@@ -161,11 +161,14 @@ impl NativeSession {
             && let Ok(selected_proxy) = &proxy
         {
             facts.connect_attempts += 1;
-            match AsyncClientWebSocket::connect_with_proxy(
+            match AsyncClientWebSocket::connect_with_proxy_observed(
                 &plan.url,
                 &plan.headers,
                 Duration::from_secs(15),
                 selected_proxy.as_deref(),
+                facts
+                    .upstream_handshake
+                    .get_or_insert_with(Default::default),
             )
             .await
             .and_then(|mut client| {
@@ -191,9 +194,9 @@ impl NativeSession {
                     facts.transport_error = Some(error.to_string());
                     if error.is_upgrade_rejection() {
                         facts.handshake_status = Some(error.status());
-                    }
-                    if matches!(error.status(), 400 | 404 | 405 | 415 | 426 | 501) {
-                        self.http_only_routes.insert(route_key.clone());
+                        if matches!(error.status(), 400 | 404 | 405 | 415 | 426 | 501) {
+                            self.http_only_routes.insert(route_key.clone());
+                        }
                     }
                 }
             }

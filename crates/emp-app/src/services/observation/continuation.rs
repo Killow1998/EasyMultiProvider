@@ -29,6 +29,8 @@ pub(crate) struct NativeContinuation {
     pub(crate) connections_opened: u32,
     pub(crate) connection_reused: Option<bool>,
     pub(crate) handshake_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) upstream_handshake: Option<emp_transport::WebSocketHandshake>,
     pub(crate) peer_close_code: Option<u16>,
     pub(crate) transport_error: Option<String>,
     pub(crate) upstream_control_events: u32,

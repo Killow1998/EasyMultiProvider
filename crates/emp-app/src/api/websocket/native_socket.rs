@@ -52,6 +52,21 @@ impl NativeSession {
         }
     }
 
+    pub(super) fn idle_close_code(
+        &self,
+        event: &Result<WebSocketEvent, ClientWebSocketError>,
+    ) -> Option<u16> {
+        let upstream = self.upstream.as_ref()?;
+        if !upstream.native || upstream.last_response.is_none() {
+            return None;
+        }
+        match event {
+            Ok(WebSocketEvent::Closed { code, .. }) => Some(code.unwrap_or(1001)),
+            Err(_) => Some(1011),
+            _ => None,
+        }
+    }
+
     pub(super) async fn finish_idle_read(
         &mut self,
         event: Result<WebSocketEvent, ClientWebSocketError>,
@@ -559,12 +574,14 @@ impl NativeSession {
         }
         if route.dialect == emp_domain::Dialect::CodexNative {
             report(TransportState::Interrupted);
-            let status = websocket
+            let (status, origin) = websocket
                 .observation
                 .native_continuation()
                 .handshake_status
-                .unwrap_or(502);
-            let event = serde_json::json!({"type":"error","status":status,"error":{"code":"websocket_connection_failed","message":"Codex WebSocket connection failed"}});
+                .map_or((502, "transport"), |status| (status, "upstream"));
+            let event = serde_json::json!({"type":"error","status":status,"error":{
+                "code":"websocket_connection_failed","message":"Codex WebSocket connection failed","origin":origin
+            }});
             websocket
                 .reject(state, route, request_body, request_headers, hooks, &event)
                 .await;

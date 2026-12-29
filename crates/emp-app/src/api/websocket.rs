@@ -268,6 +268,10 @@ async fn responses_turns(
                             biased;
                             _ = wait_for_drain(state) => break,
                             event = native_session.read_idle_upstream() => {
+                                if let Some(code) = native_session.idle_close_code(&event) {
+                                    websocket.writer.close(code, "").await;
+                                    return None;
+                                }
                                 if native_session.finish_idle_read(event, websocket, codex).await.is_err() {
                                     return None;
                                 }

@@ -38,6 +38,7 @@ pub(super) enum Fault {
     DisconnectFullOnce,
     ResetConnection,
     ExpireIncremental,
+    IdleClose,
     IdlePing { after_notices: bool },
     RejectIncremental,
     RejectInlineIds(&'static str),
@@ -268,7 +269,7 @@ impl Upstream {
                                     tools.iter().any(|tool| tool["name"] == "emp_collaboration")
                                 })
                             }),
-                            Fault::None | Fault::StatefulCpa | Fault::HttpOnlyCpa | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
+                            Fault::None | Fault::StatefulCpa | Fault::HttpOnlyCpa | Fault::IdlePing { .. } | Fault::IdleClose | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
                         };
                         if fault_applies && (fault == Fault::DisconnectFull || !fault_used.swap(true, Ordering::AcqRel)) {
                             match fault {
@@ -359,6 +360,10 @@ impl Upstream {
                             output.push(item);
                         }
                         ws.send_json(&json!({"type":"response.completed","response":{"id":last_id,"object":"response","status":"completed","model":"gpt-fixture","output":output,"end_turn":!warmup,"usage":{"input_tokens":41,"output_tokens":if warmup {0}else{1},"total_tokens":if warmup {41}else{42}}}})).unwrap();
+                        if fault == Fault::IdleClose && warmup {
+                            ws.close(1012, "fixture restarting");
+                            break;
+                        }
                         if !warmup && let Some(mut peer) = idle_peer.take() {
                             if fault == (Fault::IdlePing { after_notices: true }) {
                                 for used_percent in [12, 25] {

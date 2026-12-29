@@ -2,8 +2,10 @@ use super::compression::{DecompressionError, PerMessageDeflate};
 use super::frame::{
     FrameDecodeError, FrameDecoder, FramePoll, WebSocketEvent, close_payload, write_frame,
 };
-use super::network::{HandshakeIo, Socket, read_http_head, websocket_connection};
-use super::{ClientWebSocketError, WebSocketTraffic, websocket_accept};
+use super::network::{
+    HandshakeIo, HandshakeStage, Socket, http_response_status, read_http_head, websocket_connection,
+};
+use super::{ClientWebSocketError, WebSocketHandshake, WebSocketTraffic, websocket_accept};
 use crate::MAX_PROXY_REQUEST_BYTES;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -51,32 +53,70 @@ impl AsyncClientWebSocket {
         timeout: Duration,
         proxy: Option<&str>,
     ) -> Result<Self, ClientWebSocketError> {
-        let parsed = Url::parse(url).map_err(|_| {
-            ClientWebSocketError::new(502, "native upstream websocket endpoint is invalid")
-        })?;
-        if !matches!(parsed.scheme(), "ws" | "wss") {
-            return Err(ClientWebSocketError::new(
-                502,
-                "native upstream websocket endpoint is invalid",
-            ));
-        }
+        Self::connect_with_proxy_observed(
+            url,
+            headers,
+            timeout,
+            proxy,
+            &mut WebSocketHandshake::default(),
+        )
+        .await
+    }
+
+    pub async fn connect_with_proxy_observed(
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        timeout: Duration,
+        proxy: Option<&str>,
+        observation: &mut WebSocketHandshake,
+    ) -> Result<Self, ClientWebSocketError> {
+        *observation = WebSocketHandshake::default();
+        let (parsed, proxy) = observation
+            .measure(HandshakeStage::Setup, async {
+                let invalid_endpoint = || {
+                    ClientWebSocketError::new(502, "native upstream websocket endpoint is invalid")
+                };
+                let parsed = Url::parse(url).map_err(|_| invalid_endpoint())?;
+                if !matches!(parsed.scheme(), "ws" | "wss") {
+                    return Err(invalid_endpoint());
+                }
+                let proxy = proxy.map(Url::parse).transpose().map_err(|_| {
+                    ClientWebSocketError::new(502, "native websocket proxy is invalid")
+                })?;
+                if proxy.as_ref().is_some_and(|url| {
+                    !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                }) {
+                    return Err(ClientWebSocketError::new(
+                        502,
+                        "native websocket proxy is unsupported",
+                    ));
+                }
+                Ok((parsed, proxy))
+            })
+            .await?;
         let (mut stream, absolute_form, proxy_authorization) =
-            websocket_connection(&parsed, proxy, timeout).await?;
-        let (request, key) =
-            upgrade_request(&parsed, headers, absolute_form, proxy_authorization, true)?;
-        let mut handshake = HandshakeIo::new(stream.as_mut(), timeout);
-        handshake
-            .write_flushed(request.as_bytes())
-            .await
-            .map_err(|_| {
-                ClientWebSocketError::new(503, "native upstream websocket handshake failed")
-            })?;
-        let head = read_http_head(&mut handshake).await?;
-        let response_headers = upgrade_response(&head, &key)?;
-        let compression = response_headers
-            .get("sec-websocket-extensions")
-            .map(|value| PerMessageDeflate::negotiated(value))
-            .transpose()?;
+            websocket_connection(&parsed, proxy.as_ref(), timeout, observation).await?;
+        let (response_headers, compression) = observation
+            .measure(HandshakeStage::Upgrade, async {
+                let (request, key) =
+                    upgrade_request(&parsed, headers, absolute_form, proxy_authorization, true)?;
+                let mut handshake = HandshakeIo::new(stream.as_mut(), timeout);
+                handshake
+                    .write_flushed(request.as_bytes())
+                    .await
+                    .map_err(|error| {
+                        ClientWebSocketError::new(503, "native upstream websocket handshake failed")
+                            .with_handshake_io(error)
+                    })?;
+                let head = read_http_head(&mut handshake).await?;
+                let response_headers = upgrade_response(&head, &key)?;
+                let compression = response_headers
+                    .get("sec-websocket-extensions")
+                    .map(|value| PerMessageDeflate::negotiated(value))
+                    .transpose()?;
+                Ok((response_headers, compression))
+            })
+            .await?;
         Ok(Self::new(stream, response_headers, compression, timeout))
     }
 
@@ -638,8 +678,7 @@ pub(super) fn upgrade_response(
     let mut lines = text.split("\r\n");
     let status = lines
         .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<u16>().ok())
+        .and_then(http_response_status)
         .ok_or_else(|| ClientWebSocketError::new(502, "native websocket handshake is invalid"))?;
     if status != 101 {
         return Err(ClientWebSocketError::upgrade_rejected(
