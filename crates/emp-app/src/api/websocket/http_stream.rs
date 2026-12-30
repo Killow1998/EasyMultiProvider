@@ -195,6 +195,7 @@ pub(super) async fn serve_external(
                         state,
                         &candidate,
                         request_body,
+                        request_headers,
                         &event.body,
                     )
                 });

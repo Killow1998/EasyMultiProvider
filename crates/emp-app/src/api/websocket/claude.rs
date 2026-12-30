@@ -87,7 +87,13 @@ pub(super) async fn serve(
                 usage.observe(&response);
                 usage.finish();
                 if response["status"] == "completed" {
-                    crate::services::context::record(&state, &selected_route, &body, true);
+                    crate::services::context::record(
+                        &state,
+                        &selected_route,
+                        &body,
+                        &headers,
+                        true,
+                    );
                 }
                 save_learned_protocol(&state, learned);
                 live.finish(response, send)

@@ -59,6 +59,67 @@ fn generic_endpoints_try_chat_first_and_responses_suffixed_endpoints_flip_the_or
 }
 
 #[test]
+fn deepseek_official_auto_prefers_responses_without_overriding_explicit_protocols_or_paths() {
+    let mut provider = base_provider();
+    let mut model = base_model("demo");
+    model["upstream_id"] = json!("deepseek-v4-pro");
+    for (base, automatic) in [
+        ("https://api.deepseek.com", "responses"),
+        ("https://api.deepseek.com/v1/", "responses"),
+        ("https://api.deepseek.com/responses", "responses"),
+        ("https://api.deepseek.com/v1/responses/", "responses"),
+        (
+            "https://api.deepseek.com/chat/completions",
+            "chat_completions",
+        ),
+        (
+            "https://api.deepseek.com/v1/chat/completions/",
+            "chat_completions",
+        ),
+    ] {
+        provider["base_url"] = json!(base);
+        for (protocol, selected) in [
+            ("auto", automatic),
+            ("chat_completions", "chat_completions"),
+            ("responses", "responses"),
+        ] {
+            provider["protocol"] = json!(protocol);
+            assert_eq!(candidates(provider.clone(), model.clone()), [selected]);
+        }
+    }
+}
+
+#[test]
+fn deepseek_relays_and_other_endpoints_keep_generic_protocol_selection() {
+    let mut provider = base_provider();
+    let mut model = base_model("demo");
+    model["upstream_id"] = json!("deepseek-v4-pro");
+    provider["protocol"] = json!("chat_completions");
+    for base in [
+        "https://api.deepseek.com.relay.test/v1",
+        "https://relay.test/v1",
+        "http://api.deepseek.com",
+        "https://api.deepseek.com:9443",
+        "https://api.deepseek.com/v3.2_speciale_expires",
+    ] {
+        provider["base_url"] = json!(base);
+        assert_eq!(
+            candidates(provider.clone(), model.clone()),
+            ["chat_completions"]
+        );
+        let mut auto = provider.clone();
+        auto["protocol"] = json!("auto");
+        assert_eq!(
+            candidates(auto, model.clone()),
+            ["chat_completions", "responses"]
+        );
+    }
+    provider["base_url"] = json!("https://api.deepseek.com");
+    model["upstream_id"] = json!("deepseek-v4-flash");
+    assert_eq!(candidates(provider, model), ["chat_completions"]);
+}
+
+#[test]
 fn anthropic_auth_mode_skips_openai_protocols_entirely() {
     let provider = json!({
         "id": "anthropic", "base_url": "https://external.example/v1",

@@ -91,6 +91,12 @@ pub(super) fn project_reasoning_item(
             "encrypted_content".to_owned(),
             item["encrypted_content"].clone(),
         );
+        if item["encrypted_content"]
+            .as_str()
+            .is_some_and(|value| value.starts_with(crate::DEEPSEEK_REASONING_TOKEN_PREFIX))
+        {
+            clean.insert("summary".to_owned(), json!([]));
+        }
     }
     if preserve_summary {
         let summary = item

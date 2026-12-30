@@ -3,7 +3,7 @@ use crate::tool_definitions::custom_tool_arguments;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod tools;
 use tools::{tool_choice, tools};
@@ -218,15 +218,51 @@ fn request_tool_arguments(value: Option<&Value>) -> Result<String, ProtocolError
     Ok(value.to_owned())
 }
 
-fn flush_calls(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
-    if pending.is_empty() {
-        return;
+#[derive(Default)]
+struct AssistantHistory {
+    calls: Vec<Value>,
+    reasoning: Option<String>,
+    message_index: Option<usize>,
+}
+
+impl AssistantHistory {
+    fn flush_calls(&mut self, messages: &mut Vec<Value>) {
+        if self.calls.is_empty() {
+            return;
+        }
+        let assistant_with_reasoning = self.message_index.filter(|index| {
+            self.reasoning.is_some() || messages[*index]["reasoning_content"].is_string()
+        });
+        let index = if let Some(index) = assistant_with_reasoning {
+            index
+        } else {
+            messages.push(serde_json::json!({"role": "assistant", "content": null}));
+            messages.len() - 1
+        };
+        let message = &mut messages[index];
+        self.attach_reasoning(message);
+        message["tool_calls"] = Value::Array(std::mem::take(&mut self.calls));
     }
-    messages.push(serde_json::json!({
-        "role": "assistant",
-        "content": null,
-        "tool_calls": std::mem::take(pending),
-    }));
+
+    fn attach_reasoning(&mut self, message: &mut Value) {
+        let Some(reasoning) = self.reasoning.take() else {
+            return;
+        };
+        let mut text = message["reasoning_content"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        text.push_str(&reasoning);
+        message["reasoning_content"] = Value::String(text);
+    }
+
+    fn finish(&mut self, messages: &mut Vec<Value>) {
+        self.flush_calls(messages);
+        if let Some(index) = self.message_index {
+            self.attach_reasoning(&mut messages[index]);
+        }
+        *self = Self::default();
+    }
 }
 
 fn flush_tool_media(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
@@ -273,7 +309,10 @@ fn standalone_tool_output(item: &Map<String, Value>) -> Result<Option<Value>, Pr
     }))
 }
 
-fn messages(body: &Map<String, Value>) -> Result<Vec<Value>, ProtocolError> {
+fn messages(
+    body: &Map<String, Value>,
+    retained_reasoning: &BTreeMap<usize, String>,
+) -> Result<Vec<Value>, ProtocolError> {
     let mut messages = Vec::new();
     if let Some(instructions) = body.get("instructions") {
         messages.push(serde_json::json!({
@@ -296,11 +335,11 @@ fn messages(body: &Map<String, Value>) -> Result<Vec<Value>, ProtocolError> {
         Value::Array(source) => source.iter().collect::<Vec<_>>(),
         _ => return Err(request_error("request projection failed: invalid input")),
     };
-    let mut pending_calls = Vec::new();
+    let mut assistant = AssistantHistory::default();
     let mut pending_tool_media = Vec::new();
     let mut call_ids = BTreeSet::new();
     let mut output_ids = BTreeSet::new();
-    for raw in source {
+    for (index, raw) in source.into_iter().enumerate() {
         let Some(item) = raw.as_object() else {
             return Err(request_error(
                 "request projection failed: invalid input item",
@@ -318,7 +357,7 @@ fn messages(body: &Map<String, Value>) -> Result<Vec<Value>, ProtocolError> {
         }
         match item_type {
             "compaction" => {
-                flush_calls(&mut messages, &mut pending_calls);
+                assistant.finish(&mut messages);
                 let summary = decode_compaction(item).ok_or_else(|| {
                     request_error("request projection failed: history projection incomplete")
                 })?;
@@ -328,20 +367,27 @@ fn messages(body: &Map<String, Value>) -> Result<Vec<Value>, ProtocolError> {
                 }));
             }
             "message" => {
-                flush_calls(&mut messages, &mut pending_calls);
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                 if !matches!(role, "user" | "assistant" | "system" | "developer") {
                     return Err(request_error(
                         "request projection failed: unsupported message role",
                     ));
                 }
-                messages.push(serde_json::json!({
+                let mut message = serde_json::json!({
                     "role": role,
                     "content": chat_content(item.get("content").or(Some(&empty_input)))?,
-                }));
+                });
+                if role == "assistant" {
+                    assistant.flush_calls(&mut messages);
+                    assistant.attach_reasoning(&mut message);
+                    assistant.message_index = Some(messages.len());
+                } else {
+                    assistant.finish(&mut messages);
+                }
+                messages.push(message);
             }
             "agent_message" => {
-                flush_calls(&mut messages, &mut pending_calls);
+                assistant.finish(&mut messages);
                 messages.push(serde_json::json!({
                     "role": "user",
                     "content": agent_message_text(item)?,
@@ -377,10 +423,10 @@ fn messages(body: &Map<String, Value>) -> Result<Vec<Value>, ProtocolError> {
                 if let Some(extra) = item.get("extra_content").filter(|value| value.is_object()) {
                     call["extra_content"] = extra.clone();
                 }
-                pending_calls.push(call);
+                assistant.calls.push(call);
             }
             "function_call_output" | "custom_tool_call_output" => {
-                flush_calls(&mut messages, &mut pending_calls);
+                assistant.finish(&mut messages);
                 if let Some(standalone) = standalone_tool_output(item)? {
                     flush_tool_media(&mut messages, &mut pending_tool_media);
                     messages.push(serde_json::json!({"role": "user", "content": standalone}));
@@ -419,16 +465,23 @@ fn messages(body: &Map<String, Value>) -> Result<Vec<Value>, ProtocolError> {
                     "content": content,
                 }));
             }
-            "reasoning" | "additional_tools" => {}
+            "reasoning" => {
+                if let Some(reasoning) = retained_reasoning.get(&index) {
+                    assistant
+                        .reasoning
+                        .get_or_insert_with(String::new)
+                        .push_str(reasoning);
+                }
+            }
+            "additional_tools" => {}
             _ => {
-                flush_calls(&mut messages, &mut pending_calls);
                 return Err(request_error(
                     "request projection failed: unsupported input item",
                 ));
             }
         }
     }
-    flush_calls(&mut messages, &mut pending_calls);
+    assistant.finish(&mut messages);
     flush_tool_media(&mut messages, &mut pending_tool_media);
     Ok(messages)
 }
@@ -481,12 +534,20 @@ fn response_format(body: &Map<String, Value>) -> Result<Option<Value>, ProtocolE
 /// Translate a canonical Responses request into Chat Completions without
 /// dropping visible history, images, collaboration messages or tool pairing.
 pub fn responses_to_chat(body: &Value, upstream_model: &str) -> Result<Value, ProtocolError> {
+    responses_to_chat_with_reasoning(body, upstream_model, &BTreeMap::new())
+}
+
+pub fn responses_to_chat_with_reasoning(
+    body: &Value,
+    upstream_model: &str,
+    retained_reasoning: &BTreeMap<usize, String>,
+) -> Result<Value, ProtocolError> {
     let body = body
         .as_object()
         .ok_or_else(|| request_error("request projection failed: body must be an object"))?;
     let mut payload = serde_json::json!({
         "model": upstream_model,
-        "messages": messages(body)?,
+        "messages": messages(body, retained_reasoning)?,
         "stream": body.get("stream").is_some_and(json_truthy),
     });
     let projected_tools = tools(body)?;

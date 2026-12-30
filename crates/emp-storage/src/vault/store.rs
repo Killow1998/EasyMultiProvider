@@ -109,6 +109,10 @@ impl VaultStore {
         self.key_path.as_deref()
     }
 
+    pub fn cipher(&self) -> crate::fernet::Fernet {
+        crate::fernet::Fernet::new(&self.key)
+    }
+
     pub fn write_encrypted_bytes(&self, path: &Path, value: &[u8]) -> Result<(), FilesystemError> {
         let ciphertext = encode_vault(&self.key, value);
         atomic_write(path, &ciphertext, 0o600, true)

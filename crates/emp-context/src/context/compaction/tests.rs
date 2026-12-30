@@ -4,6 +4,52 @@ use crate::context::assess;
 use serde_json::json;
 
 #[test]
+fn scoped_reasoning_stays_with_retained_turns_but_is_not_summarized() {
+    let mut history = Vec::new();
+    for turn in 0..5 {
+        let encrypted = format!("scoped-{turn}:{}", "x".repeat(8_192));
+        history.extend([
+            message(&format!("user question {turn}")),
+            json!({"type":"reasoning", "encrypted_content":encrypted}),
+            json!({"type":"message","role":"assistant","content":format!("answer {turn}")}),
+        ]);
+    }
+    let active_start = history.len();
+    history.push(message("next question"));
+    let request =
+        json!({"input":history, "_emp_active_input_start":active_start, "max_output_tokens":32});
+    let result = compact_with_cache(
+        &request,
+        &Map::new(),
+        1_000,
+        None,
+        &mut SummaryStats::default(),
+        Some(ScopedState {
+            matches: |item| item["type"] == "reasoning" && item["encrypted_content"].is_string(),
+            keep_in_tail: true,
+        }),
+        |_| true,
+        |summary| {
+            assert!(!summary.to_string().contains("scoped-"));
+            Ok("checkpoint".into())
+        },
+    )
+    .expect("compaction");
+    let items = result["input"].as_array().unwrap();
+    let token_starts = |item: &Value, prefix| {
+        item["encrypted_content"]
+            .as_str()
+            .is_some_and(|token| token.starts_with(prefix))
+    };
+    assert!(!items.iter().any(|item| token_starts(item, "scoped-0:")));
+    let retained = items
+        .iter()
+        .position(|item| token_starts(item, "scoped-4:"))
+        .unwrap();
+    assert_eq!(items[retained + 1]["content"], "answer 4");
+}
+
+#[test]
 fn summaries_leave_output_to_the_model_unless_configured() {
     for (model, budget, expected) in [
         (Map::new(), 40_000, Value::Null),
@@ -179,6 +225,7 @@ fn interrupted_compaction_reuses_only_successful_batches() {
             1200,
             Some((&cache, &["thread", "route", "model"])),
             &mut stats,
+            None,
             |_| false,
             |request| {
                 assert!(!successful.contains(request));
@@ -235,6 +282,7 @@ fn shared_prefix_is_reused_and_extended_without_mixing_branch_history() {
             1200,
             Some((&cache, &["parent", route])),
             &mut SummaryStats::default(),
+            None,
             |_| true,
             |body| {
                 calls.push(body.to_string());

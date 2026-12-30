@@ -128,8 +128,11 @@ impl UsageWindows {
         if route.dialect == Dialect::CodexNative || !body["previous_response_id"].is_null() {
             return None;
         }
-        let (scope, anchor) = scope(route, body, headers)?;
         let input = body["input"].as_array()?;
+        if input.iter().any(emp_protocol::is_deepseek_reasoning_state) {
+            return None;
+        }
+        let (scope, anchor) = scope(route, body, headers)?;
         let (tokens, covered) = if let Some(old) = self.previous(scope) {
             let mut prefix = Prefix::new(scope);
             for item in input.get(..old.prefix.len)? {

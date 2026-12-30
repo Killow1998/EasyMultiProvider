@@ -105,6 +105,9 @@ fn native_input(source: &Value) -> Result<Value, NativeProjectionError> {
             continue;
         }
         let kind = item.get("type").and_then(Value::as_str);
+        if crate::is_deepseek_reasoning_state(item) {
+            continue;
+        }
         if kind == Some("compaction")
             && let Some(encoded) = item.get("encrypted_content").and_then(Value::as_str)
             && encoded.starts_with(COMPACTION_PREFIX)

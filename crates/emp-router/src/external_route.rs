@@ -12,6 +12,7 @@ impl<'a> ExternalRouter<'a> {
             cancelled: None,
             load_official_models,
             gemini_signatures: None,
+            deepseek_reasoning: None,
         }
     }
 
@@ -26,6 +27,52 @@ impl<'a> ExternalRouter<'a> {
     pub fn with_cancellation(mut self, cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
         self.cancelled = Some(cancelled);
         self
+    }
+
+    pub fn with_deepseek_reasoning(
+        mut self,
+        codec: std::sync::Arc<dyn DeepSeekReasoningCodec>,
+    ) -> Self {
+        self.deepseek_reasoning = Some(codec);
+        self
+    }
+
+    fn deepseek_reasoning(
+        &self,
+        route: &ResolvedRoute,
+        endpoint: &str,
+        body: &Value,
+        incoming: &BTreeMap<String, String>,
+    ) -> (Option<deepseek::ReasoningContext>, BTreeMap<usize, Value>) {
+        let context = deepseek::ReasoningContext::for_route(
+            route,
+            endpoint,
+            body,
+            incoming,
+            self.deepseek_reasoning.as_ref(),
+        );
+        let reasoning = context
+            .as_ref()
+            .map(|context| context.restore(body))
+            .unwrap_or_default();
+        (context, reasoning)
+    }
+
+    pub fn project_payload(
+        &self,
+        route: &ResolvedRoute,
+        body: &Value,
+        incoming: &BTreeMap<String, String>,
+    ) -> Result<Value, RouterError> {
+        if !deepseek::preserves_deepseek_reasoning(route) {
+            return project_external_payload(route, body);
+        }
+        let mut tools = external_tools(route);
+        let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
+        let body = prepared.as_ref();
+        let endpoint = external_endpoint(route)?;
+        let (_, reasoning) = self.deepseek_reasoning(route, &endpoint, body, incoming);
+        project_prepared_external_payload(route, body, reasoning)
     }
 
     fn check_cancelled(&self) -> Result<(), RouterError> {
@@ -46,7 +93,7 @@ impl<'a> ExternalRouter<'a> {
         &self,
         route: &ResolvedRoute,
         body: &Value,
-        _incoming: &BTreeMap<String, String>,
+        incoming: &BTreeMap<String, String>,
         ids: &ProjectionIds,
     ) -> Result<CompleteResponse, RouterError> {
         request_policy::validate(route, body, false)?;
@@ -54,7 +101,9 @@ impl<'a> ExternalRouter<'a> {
         let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
         let body = prepared.as_ref();
         let (endpoint, headers) = self.target(route, false).await?;
-        let mut payload = project_prepared_external_payload(route, body)?;
+        let (mut deepseek_reasoning, retained_reasoning) =
+            self.deepseek_reasoning(route, &endpoint, body, incoming);
+        let mut payload = project_prepared_external_payload(route, body, retained_reasoning)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
         if let Some(context) = &gemini {
             context.restore(&mut payload)?;
@@ -119,7 +168,7 @@ impl<'a> ExternalRouter<'a> {
             .map(String::as_str)
             .collect::<Vec<_>>();
         observation.observe(&upstream, false);
-        let projected = match route.protocol {
+        let mut projected = match route.protocol {
             Protocol::Auto => return Err(unresolved_protocol()),
             Protocol::ChatCompletions => response_from_chat(
                 &upstream,
@@ -141,6 +190,9 @@ impl<'a> ExternalRouter<'a> {
                 upstream
             }
         };
+        if let Some(context) = &mut deepseek_reasoning {
+            context.protect_response(&mut projected, true);
+        }
         let names = if route.protocol == Protocol::Responses {
             portable_custom_tool_names(body).map_err(portable_request_error)?
         } else {
@@ -154,10 +206,11 @@ impl<'a> ExternalRouter<'a> {
                 .get("_emp_preserve_reasoning_summary")
                 .and_then(Value::as_bool)
                 == Some(true),
-            model
-                .get("_emp_preserve_reasoning_state")
-                .and_then(Value::as_bool)
-                == Some(true),
+            deepseek_reasoning.is_some()
+                || model
+                    .get("_emp_preserve_reasoning_state")
+                    .and_then(Value::as_bool)
+                    == Some(true),
         )
         .map_err(portable_response_error)?;
         if route.protocol == Protocol::Responses {
@@ -297,7 +350,7 @@ impl<'a> ExternalRouter<'a> {
         &self,
         route: &ResolvedRoute,
         body: &Value,
-        _incoming: &BTreeMap<String, String>,
+        incoming: &BTreeMap<String, String>,
         ids: &ProjectionIds,
     ) -> Result<ExternalStream, RouterError> {
         let request_started = std::time::Instant::now();
@@ -307,7 +360,9 @@ impl<'a> ExternalRouter<'a> {
         let body = prepared.as_ref();
         let (endpoint, mut headers) = self.target(route, true).await?;
         headers.insert("Accept".to_owned(), "text/event-stream".to_owned());
-        let mut payload = project_prepared_external_payload(route, body)?;
+        let (deepseek_reasoning, retained_reasoning) =
+            self.deepseek_reasoning(route, &endpoint, body, incoming);
+        let mut payload = project_prepared_external_payload(route, body, retained_reasoning)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
         if let Some(context) = &gemini {
             context.restore(&mut payload)?;
@@ -332,10 +387,11 @@ impl<'a> ExternalRouter<'a> {
             .get("_emp_preserve_reasoning_summary")
             .and_then(Value::as_bool)
             == Some(true);
-        let preserve_state = model
-            .get("_emp_preserve_reasoning_state")
-            .and_then(Value::as_bool)
-            == Some(true);
+        let preserve_state = deepseek_reasoning.is_some()
+            || model
+                .get("_emp_preserve_reasoning_state")
+                .and_then(Value::as_bool)
+                == Some(true);
         let names = if route.protocol == Protocol::Responses {
             portable_custom_tool_names(body).map_err(portable_request_error)?
         } else {
@@ -418,6 +474,7 @@ impl<'a> ExternalRouter<'a> {
             failure: None,
             ids: ids.clone(),
             gemini,
+            deepseek_reasoning,
         };
         match &mut stream.projection {
             StreamProjection::Chat(projector)
@@ -468,7 +525,7 @@ impl<'a> ExternalRouter<'a> {
             ))
         } else {
             Ok((
-                endpoint(provider, route.protocol)?,
+                external_endpoint(route)?,
                 upstream_headers(provider, route.protocol)?,
             ))
         }

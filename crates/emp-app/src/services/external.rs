@@ -54,7 +54,7 @@ pub(crate) fn complete(
     outcome.upstream_observation(&result.observation);
     outcome.observe(&result.body);
     if result.body["status"] == "completed" {
-        crate::services::context::record(state, &candidate, body, true);
+        crate::services::context::record(state, &candidate, body, incoming, true);
     }
     save_learned_protocol(state, learned);
     Ok(result)
@@ -97,7 +97,36 @@ pub(super) fn router<'state>(
         state.backend.configuration.official_models,
     )
     .with_gemini_signatures(state.backend.transport.gemini_signatures.clone())
+    .with_deepseek_reasoning(std::sync::Arc::new(DeepSeekCipher(
+        state.backend.configuration.vault.cipher(),
+    )))
     .with_cancellation(cancelled)
+}
+
+pub(super) fn project_context_payload(
+    state: &ServerState,
+    route: &ResolvedRoute,
+    body: &Value,
+    incoming: &BTreeMap<String, String>,
+) -> Result<Value, RouterError> {
+    if emp_router::preserves_deepseek_reasoning(route) {
+        return router(state, &|| false).project_payload(route, body, incoming);
+    }
+    emp_router::project_external_payload(route, body)
+}
+
+struct DeepSeekCipher(emp_state::fernet::Fernet);
+
+impl emp_router::DeepSeekReasoningCodec for DeepSeekCipher {
+    fn seal(&self, state: &Value) -> String {
+        String::from_utf8(self.0.encrypt(state.to_string().as_bytes()))
+            .expect("Fernet tokens are ASCII")
+    }
+
+    fn open(&self, token: &str) -> Option<Value> {
+        let state = self.0.decrypt(token.as_bytes()).ok()?;
+        serde_json::from_slice(&state).ok()
+    }
 }
 
 struct Execution<'a> {
@@ -148,7 +177,7 @@ impl Execution<'_> {
                 };
                 if error.error_class() == FailureClass::ContextLengthExceeded {
                     tokio::task::block_in_place(|| {
-                        crate::services::context::record(state, &candidate, body, false)
+                        crate::services::context::record(state, &candidate, body, incoming, false)
                     });
                 }
                 let retry = if let Some(turn) = cpa
