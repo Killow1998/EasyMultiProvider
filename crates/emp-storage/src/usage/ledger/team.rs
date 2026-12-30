@@ -7,6 +7,24 @@ fn report_model(model: &str) -> &str {
 }
 
 impl UsageLedger {
+    pub fn count_pending_team_reports(path: &std::path::Path) -> Result<u64> {
+        let database = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let exists = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_outbox')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !exists {
+            return Ok(0);
+        }
+        let count: i64 =
+            database.query_row("SELECT COUNT(*) FROM team_outbox", [], |row| row.get(0))?;
+        u64::try_from(count).map_err(|_| UsageError)
+    }
+
     pub(super) fn insert_team_event(
         transaction: &rusqlite::Transaction<'_>,
         scope: &str,

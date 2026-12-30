@@ -8,17 +8,36 @@ pub struct SessionBillPage {
     pub matching_sessions: Option<Vec<String>>,
 }
 
+const CREATE_SESSIONS: &str = "CREATE TABLE usage_sessions (
+    event_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    PRIMARY KEY(event_id,session_id)) WITHOUT ROWID;";
+
+pub(super) fn compact(connection: &mut Connection) -> Result<()> {
+    let tx = connection.transaction()?;
+    let compact: bool = tx.query_row(
+        "SELECT wr FROM pragma_table_list('usage_sessions') WHERE schema='main'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !compact {
+        tx.execute_batch("ALTER TABLE usage_sessions RENAME TO old_usage_sessions;")?;
+        tx.execute_batch(CREATE_SESSIONS)?;
+        tx.execute_batch("INSERT INTO usage_sessions SELECT * FROM old_usage_sessions ORDER BY event_id,session_id;
+            DROP TABLE old_usage_sessions;")?;
+        report_hours::install(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
     if connection.table_exists(None, "usage_sessions")? {
         return Ok(());
     }
     let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(CREATE_SESSIONS)?;
     transaction.execute_batch(
-        "CREATE TABLE usage_sessions (
-            event_id TEXT NOT NULL, session_id TEXT NOT NULL,
-            PRIMARY KEY(event_id,session_id));
-         CREATE INDEX IF NOT EXISTS usage_session ON usage_sessions(session_id,event_id);
-         INSERT OR IGNORE INTO usage_sessions
+        "INSERT OR IGNORE INTO usage_sessions
          SELECT json_extract(facts,'$.usage_event_id'),session_id FROM call_records
          WHERE length(session_id) BETWEEN 1 AND 256
            AND CASE WHEN json_valid(facts) THEN

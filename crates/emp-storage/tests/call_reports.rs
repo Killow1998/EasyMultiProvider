@@ -1043,3 +1043,65 @@ fn unsafe_ledger_companions_do_not_replace_or_change_their_targets() {
     assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
     fs::rename(captured, companion).unwrap();
 }
+
+#[test]
+fn offline_compaction_preserves_history_outbox_order_and_cache_invalidation() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let path = root.path().join("usage.sqlite3");
+    let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.));
+    let ledger = UsageLedger::new(path.clone(), Arc::clone(&prices));
+    ledger
+        .record_call(
+            &json!({"request_id":"example","route":"responses","success":true,
+        "model_id":"demo/model","input_tokens":120,"output_tokens":50,"status":200}),
+            12.,
+            15.,
+        )
+        .unwrap();
+    let history = ledger.query_calls(&filter()).unwrap();
+    drop(ledger);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE usage_sessions;
+        CREATE TABLE usage_sessions(event_id TEXT NOT NULL, session_id TEXT NOT NULL,PRIMARY KEY(event_id,session_id));
+        CREATE INDEX usage_session ON usage_sessions(session_id,event_id);
+        INSERT INTO usage_sessions VALUES ('event','one'),('event','two');
+        INSERT INTO team_outbox VALUES ('scope','z','{}'),('scope','a','{}');
+        INSERT INTO usage_events(id,observed_at,category,owner,model,service_tier,operation,rates)
+             VALUES('event',15,'api','x','model','','responses','{}');").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        UsageLedger::compact_offline(&path).unwrap();
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let query = |s| db.query_row(s, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        query(
+            "SELECT COUNT(*) FROM usage_sessions WHERE event_id='event' AND session_id IN ('one','two')"
+        ),
+        2
+    );
+    let version = query("SELECT revision FROM report_hours WHERE hour=0");
+    db.execute("INSERT INTO usage_sessions VALUES('event','three')", [])
+        .unwrap();
+    assert!(query("SELECT revision FROM report_hours WHERE hour=0") > version);
+    let order: String = db
+        .query_row(
+            "SELECT group_concat(event_id,',' ORDER BY rowid) FROM team_outbox",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(order, "z,a");
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    drop(db);
+    assert_eq!(
+        UsageLedger::new(path, prices)
+            .query_calls(&filter())
+            .unwrap(),
+        history
+    );
+}
