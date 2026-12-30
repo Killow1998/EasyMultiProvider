@@ -29,6 +29,7 @@ impl SessionScope {
                 | "subagent"
                 | "review"
                 | "sidechat"
+                | "composer_predictions"
                 | "compaction"
                 | "memory_extraction"
                 | "memory_consolidation"

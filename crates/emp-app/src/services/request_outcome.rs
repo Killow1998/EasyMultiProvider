@@ -96,9 +96,16 @@ impl<'a> RequestGuard<'a> {
         headers: &BTreeMap<String, String>,
         _identity: Option<&str>,
     ) {
-        let _ = route;
-        self.owner(&account_owner(headers));
-        self.pending_mut().event["team_usage"] = Value::Null;
+        let owner = account_owner(headers);
+        self.owner(&owner);
+        let event = &mut self.pending_mut().event;
+        event["team_usage"] = Value::Null;
+        if event["session_kind"] == "composer_predictions" {
+            event["usage_issue"] = json!(
+                (owner.starts_with("account:") && route.is_official_codex_backend())
+                    .then_some("composer_prediction_no_api_estimate")
+            );
+        }
     }
 
     pub(crate) fn new(

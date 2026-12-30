@@ -271,7 +271,23 @@ fn native_large_context_keeps_twenty_incremental_turns_for_imported_and_default_
                 .sum::<u64>(),
             1
         );
+        let initial = &receipts[0]["request_bytes_by_kind"];
+        let image_bytes: usize = input
+            .iter()
+            .filter_map(|item| item["content"].as_array())
+            .flatten()
+            .filter(|part| part["type"] == "input_image")
+            .map(|part| serde_json::to_vec(part).unwrap().len())
+            .sum();
+        assert!(image_bytes > 0);
+        assert_eq!(initial["images"], image_bytes);
+        assert!(initial["tool_inputs"].as_u64().unwrap() > 0);
+        assert!(initial["tool_outputs"].as_u64().unwrap() > 0);
+        assert_eq!(receipts[1]["request_bytes_by_kind"]["images"], 0);
         for receipt in receipts {
+            let parts = receipt["request_bytes_by_kind"].as_object().unwrap();
+            let measured: u64 = parts.values().map(|n| n.as_u64().unwrap()).sum();
+            assert_eq!(receipt["upstream_decoded_bytes_sent"], measured);
             assert_eq!(receipt["byte_scope"], "websocket_text_payload");
             assert_eq!(receipt["permessage_deflate"], false);
             assert_eq!(

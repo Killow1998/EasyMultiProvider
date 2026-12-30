@@ -145,7 +145,7 @@ fn native_prewarm_close_during_the_next_upload_leaves_recovery_to_codex() {
         websocket
             .send_json(&json!({"type":"codex.rate_limits","rate_limits":null}))
             .unwrap();
-        websocket.close(1000, "");
+        websocket.close(1000, "synthetic private close reason");
     }
     let recovery = Deadline::after(test_timeout(Duration::from_secs(3)));
     let terminal = next_test_terminal(&mut client, &recovery);
@@ -192,6 +192,17 @@ fn native_prewarm_close_during_the_next_upload_leaves_recovery_to_codex() {
         .unwrap();
     assert_eq!(interrupted["upstream_response_event_seen"], false);
     assert_eq!(interrupted["upstream_control_events"], 1);
+    assert_eq!(interrupted["upstream_close_phase"], "during_upload");
+    assert_eq!(
+        interrupted["upstream_controls_during_upload"]["rate_limits"],
+        1
+    );
+    assert_eq!(interrupted["peer_close_has_reason"], true);
+    assert!(
+        !json!(journal)
+            .to_string()
+            .contains("synthetic private close reason")
+    );
     assert!(interrupted["upstream_decoded_bytes_sent"].is_null());
 }
 
@@ -261,7 +272,7 @@ fn failed_upload_does_not_force_another_session_or_retry_to_http() {
 #[test]
 fn idle_close_reaches_the_client_before_it_can_reuse_a_dead_prewarm() {
     let upstream = Upstream::with_fault(1024 * 1024, Fault::IdleClose);
-    let (_directory, server, model) = server(&upstream, false);
+    let (directory, server, model) = server(&upstream, false);
     let mut client = connect(&server, "idle-close");
     let mut warm = small_request(&model, None, "window");
     warm["generate"] = json!(false);
@@ -272,6 +283,16 @@ fn idle_close_reaches_the_client_before_it_can_reuse_a_dead_prewarm() {
     assert_eq!(frame, WebSocketPoll::Closed { code: Some(1012) });
     client.close();
     server.shutdown().unwrap();
+    let journal = crate::tests::internal_events_contract::final_journal(directory.path());
+    let close = journal
+        .iter()
+        .find(|row| row["event"] == "websocket_upstream_idle_close")
+        .unwrap();
+    assert_eq!(close["fields"]["upstream_close_phase"], "before_upload");
+    assert_eq!(close["fields"]["prior_was_prewarm"], true);
+    assert_eq!(close["fields"]["peer_close_code"], 1012);
+    assert_eq!(close["fields"]["peer_close_has_reason"], true);
+    assert!(!json!(journal).to_string().contains("fixture restarting"));
 }
 
 #[test]
@@ -323,9 +344,45 @@ fn prewarm_disconnect_after_a_rate_limit_event_requests_full_history() {
         .find(|receipt| receipt["peer_close_code"] == 1000)
         .unwrap();
     assert_eq!(failed["prior_was_prewarm"], true);
-    assert_eq!(failed["upstream_control_events"], 1);
+    assert_eq!(failed["upstream_control_events"], 2);
+    assert_eq!(failed["upstream_control_types"]["rate_limits"], 1);
+    assert_eq!(failed["upstream_control_types"]["keepalive"], 1);
+    assert_eq!(failed["upstream_close_phase"], "awaiting_response_event");
+    assert_eq!(failed["peer_close_has_reason"], false);
     assert_eq!(failed["upstream_response_event_seen"], false);
     assert_private(&journal);
+}
+
+#[test]
+fn prewarm_close_after_a_model_event_reports_the_phase_without_the_close_text() {
+    let upstream = Upstream::with_fault(1024 * 1024, Fault::DisconnectIncrementalAfterResponse);
+    let (directory, server, model) = server(&upstream, false);
+    let mut client = connect(&server, "model-event-close");
+    let mut warm = small_request(&model, None, "window");
+    warm["generate"] = json!(false);
+    let prior = completed(turn(&mut client, &warm));
+    let result = turn(&mut client, &small_request(&model, Some(&prior), "window"));
+    assert_eq!(result["type"], "response.failed");
+    assert_eq!(
+        result["response"]["error"]["failure_reason"],
+        "stream_incomplete"
+    );
+    client.close();
+    server.shutdown().unwrap();
+    let journal = crate::tests::internal_events_contract::final_journal(directory.path());
+    let receipts = receipts(&journal);
+    let close = receipts
+        .iter()
+        .find(|receipt| receipt["peer_close_code"] == 1012)
+        .unwrap();
+    assert_eq!(close["upstream_close_phase"], "after_response_event");
+    assert_eq!(close["upstream_response_event_seen"], true);
+    assert_eq!(close["peer_close_has_reason"], true);
+    assert!(
+        !json!(journal)
+            .to_string()
+            .contains("synthetic private close reason")
+    );
 }
 
 #[test]

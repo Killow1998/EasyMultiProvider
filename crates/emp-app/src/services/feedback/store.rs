@@ -296,10 +296,11 @@ impl Store {
             && let Some(issue) = get_issue(
                 db,
                 "SELECT issue FROM problem_refs JOIN problems ON problems.id = problem_refs.problem
-                 WHERE reference = ?1 AND operation = 'responses' AND open = 1",
+                 WHERE reference = ?1 AND open = 1",
                 reference,
             )?
             && issue.continuation_required
+            && issue.summary.operation == result.operation
             && issue.summary.occurrences == 1
         {
             recover(db, issue, now, true)?;

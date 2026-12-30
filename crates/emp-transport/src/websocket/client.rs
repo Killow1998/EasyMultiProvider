@@ -19,7 +19,7 @@ use url::Url;
 pub struct AsyncClientWebSocket {
     pub(super) stream: Box<dyn Socket>,
     closed: bool,
-    peer_close_code: Option<u16>,
+    peer_close: Option<WebSocketPeerClose>,
     response_headers: BTreeMap<String, String>,
     pub(super) compression: Option<PerMessageDeflate>,
     pub(super) max_message_bytes: usize,
@@ -44,6 +44,12 @@ pub enum WebSocketUpload {
     Complete,
     Interrupted,
     ClosedBeforeWrite,
+}
+
+#[derive(Clone, Copy)]
+pub struct WebSocketPeerClose {
+    pub code: u16,
+    pub has_reason: bool,
 }
 
 impl AsyncClientWebSocket {
@@ -129,7 +135,7 @@ impl AsyncClientWebSocket {
         Self {
             stream,
             closed: false,
-            peer_close_code: None,
+            peer_close: None,
             response_headers,
             compression,
             max_message_bytes: MAX_PROXY_REQUEST_BYTES,
@@ -147,7 +153,14 @@ impl AsyncClientWebSocket {
         &self.response_headers
     }
     pub const fn peer_close_code(&self) -> Option<u16> {
-        self.peer_close_code
+        match self.peer_close {
+            Some(close) => Some(close.code),
+            None => None,
+        }
+    }
+
+    pub const fn peer_close(&self) -> Option<WebSocketPeerClose> {
+        self.peer_close
     }
 
     pub const fn traffic(&self) -> super::WebSocketTraffic {
@@ -214,7 +227,7 @@ impl AsyncClientWebSocket {
     pub async fn send_json_reading_replies(
         &mut self,
         value: &Value,
-        classify: impl Fn(&str) -> UploadReply,
+        classify: impl FnMut(&str) -> UploadReply,
     ) -> Result<WebSocketUpload, ClientWebSocketError> {
         let text = serde_json::to_string(value).map_err(|_| {
             ClientWebSocketError::new(500, "native websocket request serialization failed")
@@ -250,7 +263,7 @@ impl AsyncClientWebSocket {
         decoded_bytes: usize,
         payload: &[u8],
         compressed: bool,
-        classify: impl Fn(&str) -> UploadReply,
+        mut classify: impl FnMut(&str) -> UploadReply,
     ) -> Result<WebSocketUpload, ClientWebSocketError> {
         let result = {
             let mut read_bytes = 0usize;
@@ -288,7 +301,7 @@ impl AsyncClientWebSocket {
                                 let event = match frame {
                                     Ok(frame) => decode_event(
                                         frame, &mut self.compression, self.max_message_bytes, &mut self.traffic,
-                                        &mut self.peer_close_code, &mut self.protocol_close,
+                                        &mut self.peer_close, &mut self.protocol_close,
                                     ),
                                     Err(error) => Err(map_frame_error(error, &mut self.traffic, &mut self.protocol_close)),
                                 };
@@ -457,7 +470,7 @@ impl AsyncClientWebSocket {
     async fn read_frame(&mut self) -> Result<FramePoll, ClientWebSocketError> {
         if self.closed {
             return Ok(FramePoll::Closed {
-                code: self.peer_close_code,
+                code: self.peer_close_code(),
                 payload: Vec::new(),
             });
         }
@@ -473,7 +486,7 @@ impl AsyncClientWebSocket {
             &mut self.compression,
             self.max_message_bytes,
             &mut self.traffic,
-            &mut self.peer_close_code,
+            &mut self.peer_close,
             &mut self.protocol_close,
         )
     }
@@ -484,14 +497,21 @@ fn decode_event(
     compression: &mut Option<PerMessageDeflate>,
     max_message_bytes: usize,
     traffic: &mut WebSocketTraffic,
-    peer_close_code: &mut Option<u16>,
+    peer_close: &mut Option<WebSocketPeerClose>,
     protocol_close: &mut Option<(u16, &'static str)>,
 ) -> Result<WebSocketEvent, ClientWebSocketError> {
     match frame {
         FramePoll::Pending => unreachable!("async frame reads wait for I/O"),
         FramePoll::Ping(payload) => Ok(WebSocketEvent::Ping(payload)),
         FramePoll::Closed { code, payload } => {
-            *peer_close_code = code;
+            if let Some(code) = code.filter(|_| payload.len() >= 2) {
+                *peer_close = Some(WebSocketPeerClose {
+                    code,
+                    has_reason: payload.len() > 2,
+                });
+            } else if code.is_none() {
+                *peer_close = None;
+            }
             Ok(WebSocketEvent::Closed { code, payload })
         }
         FramePoll::Message {

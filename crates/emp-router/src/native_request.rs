@@ -109,6 +109,13 @@ pub fn request_headers(
             }
         }
     }
+    if matches!(auth, NativeAuth::Account(_)) || headers.contains_key("chatgpt-account-id") {
+        for name in ["x-codex-exclude", "x-codex-exclude-stream-fields"] {
+            if let Some(value) = lower.get(name) {
+                headers.insert(name.into(), (*value).clone());
+            }
+        }
+    }
     for (source, target) in CONTEXT_HEADERS {
         if let Some(value) = lower.get(*source).filter(|value| !value.is_empty()) {
             headers.insert((*target).to_owned(), (*value).clone());
@@ -139,5 +146,61 @@ mod tests {
         assert_eq!(headers["thread-id"], "thread");
         assert_eq!(headers["Accept"], "text/event-stream");
         assert!(!headers.contains_key("Cookie"));
+    }
+
+    #[test]
+    fn native_subscription_keeps_response_exclusions_without_changing_identity() {
+        let mut incoming = BTreeMap::from([
+            ("Authorization".into(), "Bearer fixture-native".into()),
+            ("chatgpt-account-id".into(), "fixture-native-owner".into()),
+            ("User-Agent".into(), "fixture-codex".into()),
+            ("version".into(), "fixture-version".into()),
+        ]);
+        let plain = request_headers(NativeAuth::Forward, &incoming, true).unwrap();
+        assert!(!plain.contains_key("x-codex-exclude"));
+        assert!(!plain.contains_key("x-codex-exclude-stream-fields"));
+        incoming.insert("X-Codex-Exclude".into(), "tools,usage.attribution".into());
+        incoming.insert(
+            "x-codex-exclude-stream-fields".into(),
+            "delta.sequence_number,reasoning.added.encrypted_content".into(),
+        );
+        let imported = BTreeMap::from([
+            ("Authorization".into(), "Bearer fixture-import".into()),
+            ("chatgpt-account-id".into(), "fixture-import-owner".into()),
+        ]);
+        let key = BTreeMap::from([("Authorization".into(), "Bearer fixture-api-key".into())]);
+        for (auth, credential, expected) in [
+            (NativeAuth::Forward, "Bearer fixture-native", true),
+            (
+                NativeAuth::Account(&imported),
+                "Bearer fixture-import",
+                true,
+            ),
+            (
+                NativeAuth::Implicit(Some(&key)),
+                "Bearer fixture-api-key",
+                false,
+            ),
+        ] {
+            let headers = request_headers(auth, &incoming, true).unwrap();
+            assert_eq!(headers["Authorization"], credential);
+            assert!(headers["User-Agent"].starts_with("EMP/"));
+            assert!(!headers.contains_key("version"));
+            for (name, value) in [
+                ("x-codex-exclude", "tools,usage.attribution"),
+                (
+                    "x-codex-exclude-stream-fields",
+                    "delta.sequence_number,reasoning.added.encrypted_content",
+                ),
+            ] {
+                assert_eq!(
+                    headers.get(name).map(String::as_str),
+                    expected.then_some(value)
+                );
+            }
+        }
+        let matched = request_headers(NativeAuth::Implicit(None), &incoming, false).unwrap();
+        assert_eq!(matched["User-Agent"], "fixture-codex");
+        assert_eq!(matched["x-codex-exclude"], "tools,usage.attribution");
     }
 }

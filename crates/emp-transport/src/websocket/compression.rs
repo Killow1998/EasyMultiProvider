@@ -54,7 +54,7 @@ impl PerMessageDeflate {
             ));
         }
         Ok(Self {
-            compressor: Compress::new_with_window_bits(Compression::fast(), false, client_bits),
+            compressor: Compress::new_with_window_bits(Compression::new(2), false, client_bits),
             decompressor: Decompress::new_with_window_bits(false, server_bits),
             client_no_context_takeover,
             server_no_context_takeover,
