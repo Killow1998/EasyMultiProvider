@@ -192,7 +192,9 @@ def run_created_flow(args: argparse.Namespace, address_space_limit_bytes: int) -
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
             reservation.bind(("127.0.0.1", 0))
             emp_port = reservation.getsockname()[1]
-        emp_config = write_emp_configuration(root, provider.base_url, emp_port)
+        emp_config = write_emp_configuration(
+            root, provider.base_url, emp_port, context_window=32768
+        )
         emp = EmpServer(
             emp_bin,
             emp_config,

@@ -34,7 +34,9 @@ def make_env(home: Path, codex_home: Path, temp_dir: Path, provider_key: str) ->
     }
 
 
-def write_emp_configuration(root: Path, upstream_url: str, port: int) -> Path:
+def write_emp_configuration(
+    root: Path, upstream_url: str, port: int, *, context_window: int = 8192
+) -> Path:
     config_path = root / "emp-config.json"
     config = {
         "host": "127.0.0.1",
@@ -54,7 +56,7 @@ def write_emp_configuration(root: Path, upstream_url: str, port: int) -> Path:
                 "id": model,
                 "provider": "fixture",
                 "upstream_id": model,
-                "context_window": 8192,
+                "context_window": context_window,
                 "output_limit": 1024,
                 "enabled": True,
             }

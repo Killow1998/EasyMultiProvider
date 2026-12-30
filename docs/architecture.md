@@ -1662,7 +1662,7 @@ EMP does not migrate saved checkpoints in the background.
 
 Explicit Native restoration, normal WebUI Quit and `EMP restore` still attempt
 to convert eligible idle EMP checkpoints before restoring configuration. They
-share the existing bounded, append-only migration and transaction backups;
+share the same append-only migration. Repair originals are temporary: EMP retires them only after publishing all files and committing the transaction. Interrupted transactions keep their recovery data;
 native opaque reasoning and tool call/result pairs remain intact. Closed failed
 turns preserve their error
 records and remain eligible; closed-lineage replay excludes unfinished turns
