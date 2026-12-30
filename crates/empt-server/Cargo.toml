@@ -21,3 +21,7 @@ serde_json.workspace = true
 sha2 = "0.10.9"
 tempfile = "3"
 tiny_http = "0.12"
+zstd = "0.13"
+
+[dev-dependencies]
+emp-test-support = { path = "../emp-test-support" }

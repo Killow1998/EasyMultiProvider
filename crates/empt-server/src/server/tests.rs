@@ -909,3 +909,41 @@ fn directory_and_profile_share_rolling_windows_and_visibility() {
         assert_eq!(totals["estimated_usd_nanos"], requests * 200);
     }
 }
+
+#[test]
+fn large_team_backup_roundtrips_and_refuses_an_occupied_destination() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let source = root.path().join("workspace.sqlite3");
+    let db = Connection::open(&source).unwrap();
+    initialize_schema(&db).unwrap();
+    let salt = [3_u8; 16];
+    let key = FernetKey::from_encoded(&URL_SAFE.encode(derive(PASSWORD, &salt))).unwrap();
+    db.execute(
+        "INSERT INTO workspace VALUES('team','fixture',?,?)",
+        params![salt.as_slice(), encode_vault(&key, b"fixture")],
+    )
+    .unwrap();
+    db.execute_batch(
+        "CREATE TABLE large_fixture (value BLOB);
+                      INSERT INTO large_fixture VALUES (zeroblob(67108864));",
+    )
+    .unwrap();
+    let file = root.path().join("large.empteam");
+    let target = root.path().join("restored");
+    backup::export(root.path(), &file, PASSWORD).unwrap();
+    let archive: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(archive["format"], "emp-team-backup-v2");
+    assert!(backup::export(root.path(), &file, PASSWORD).is_err());
+    backup::restore(&target, &file, PASSWORD).unwrap();
+    assert_eq!(
+        backup::restore(&target, &file, PASSWORD).unwrap_err().0,
+        409
+    );
+    let copy = Connection::open(target.join("workspace.sqlite3")).unwrap();
+    assert_eq!(
+        copy.query_row("SELECT length(value) FROM large_fixture", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        67108864
+    );
+}
