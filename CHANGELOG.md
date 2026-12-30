@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+## 0.18.0 (2026-12-31)
+
+### 中文
+
+**存储管理**
+
+- **看清 EMP 占用了多少空间。** 打开「设置 → 本机存储」，按分类查看占用和明细，按需清理以往的诊断日志、旧教程缓存和已核验的历史修复备份。
+- **会话修复后自动回收临时备份。** 只有整次修复确认完成后才会清理。仍需用于恢复的文件会保留。
+- **整理账本不丢用量，卸载前可先预览。** 从存储页复制整理命令，退出 EMP 后运行。卸载预览会列出本机文件和待上报的团队用量，保留 Codex 原始配置、登录和会话。
+
+**模型与连接**
+
+- **DeepSeek 思考模式支持连续工具调用和追问。** Chat Completions 和 Responses 都能回传新回复所需的思考状态。官方直连的受支持模型选「自动」时优先使用 Responses，已有 Chat 配置不变。
+- **OpenAI CPA 可以按模型默认请求 Fast。** 默认跟随 Codex。为支持的模型开启后，下一次普通请求未指定速度档位时才会请求优先档，实际可用性和用量取决于号池。
+- **减少大请求的 WebSocket 上传流量。** 在已启用压缩的连接上改进压缩效果。调用记录能区分输入框预测和侧边对话，诊断可显示断线发生在上传前、上传中还是等待或接收回复时。
+
+**命令行和应用接入**
+
+- **不打开网页也能查询 EMP。** 使用 `EMP status` 查看状态，`EMP models list --json` 列出模型，`EMP help skill` 离线阅读内置管理指南。
+- **多款应用可共用一个 EMP。** 用 `EMP serve --shared` 启动或复用服务，在「设置 → 通用 → 应用授权」分别授予和撤销管理权限。管理凭据和模型调用 Key 分开使用。
+
+本次更新 EMP Core，无需更新模组或团队服务端。
+
+### English
+
+**Storage**
+
+- **See what takes up space.** Open Settings → Storage for totals and a breakdown by category. You can clear previous diagnostic logs, old tutorial files and verified history repair backups.
+- **Temporary backups are retired after a successful repair.** EMP keeps recovery files until the entire repair is confirmed.
+- **Compact the ledger or preview removal.** Copy the compaction command and run it after quitting EMP to reclaim unused space without deleting usage. The uninstall preview lists local files and pending Team reports. Original Codex settings, sign-ins and conversations are preserved.
+
+**Models and connections**
+
+- **Continue DeepSeek tool calls and follow-ups in thinking mode.** Both Chat Completions and Responses can return the required reasoning state from new replies. Auto prefers Responses for supported models at the official base URL. Existing Chat settings are unchanged.
+- **Request Fast by default for individual OpenAI CPA models.** EMP follows Codex unless you enable this option for a supported model. It applies to the next regular request without an explicit tier. Availability and usage depend on the pool.
+- **Send fewer bytes on compressed WebSocket connections.** EMP improves compression for large requests. Call history distinguishes composer predictions from side chats, and diagnostics show when a connection closed relative to the upload and response.
+
+**Command line and app access**
+
+- **Query EMP without opening a browser.** Use `EMP status` to check the service, `EMP models list --json` to list models and `EMP help skill` to read the bundled management guide offline.
+- **Share one EMP instance across apps.** Start or reuse it with `EMP serve --shared`. Grant or revoke access for each app under Settings → General → App authorizations. Management credentials are separate from inference keys.
+
+This update only requires EMP Core. You can keep your current modules and Team server.
+
 ## 0.17.2 (2026-12-29)
 
 ### 中文

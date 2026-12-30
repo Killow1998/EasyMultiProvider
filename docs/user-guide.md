@@ -43,6 +43,21 @@ Choose **Add service**, select a preset or **Custom API**, then save the service
 Use its settings to update the model list. A model in a catalog does not prove
 your account can run it. Testing a model sends a request and may incur charges.
 
+### DeepSeek
+
+For `deepseek-v4-pro` and `deepseek-flash` on `https://api.deepseek.com`,
+**Auto** uses the [official Responses API](https://api-docs.deepseek.com/guides/responses_api/)
+with the base URL or `/v1`. If the URL ends in `/chat/completions` or `/responses`,
+**Auto** uses that protocol. You can explicitly select **Chat Completions** or
+**Responses**; existing Chat Completions configurations stay on Chat Completions.
+Third-party services keep their configured endpoint and protocol.
+
+For continued tool calls and follow-up questions, new turns keep encrypted
+reasoning state in the conversation and send it back only to its original
+DeepSeek route. EMP cannot recover reasoning omitted from older conversations.
+If Chat Completions rejects an older conversation for missing reasoning,
+start a new conversation with the context you still need.
+
 ### Inception
 
 For Mercury 3, choose **Inception / Mercury**, enter your Inception API key, then
@@ -60,7 +75,11 @@ subscription catalogs, then the catalog bundled with the installed Codex.
 This works with an EMP Local Key even without a ChatGPT subscription.
 Update the model list to pick up changes from the pool. In **Edit model**,
 set a context window within the supported range or clear it to follow Codex.
-Selecting **Fast** requests priority; the pool decides whether it can serve that tier.
+If Codex doesn’t show a Fast button, you can turn on **Use Fast by default**
+for a model that supports priority. Starting with the next regular request,
+EMP asks for priority only if Codex has not specified a tier. No restart is
+needed. Turn it off to follow Codex. Priority may increase usage, and the pool
+decides whether it can serve that tier.
 
 With Responses, EMP tries WebSocket on the first real Codex WebSocket request.
 If the pool accepts the previous response ID, later turns and tool results send
@@ -322,6 +341,22 @@ login fetches the live list, while EMP Local Key uses a local catalog file.
 No special launch command is needed. An already-open Codex client may need a
 normal restart after its current work finishes to load changed settings.
 
+### Storage
+
+Open **Settings → Storage** to see how much space EMP uses on this device.
+The colored bar shows the share of each category. Expand the breakdown for
+individual sizes. Cleaning old logs keeps the current run’s logs. EMP retires
+temporary backups after a successful history repair and keeps any backups
+whose repair could not be verified.
+
+- **Compact usage ledger**: Copy the command, quit EMP and run it in a terminal.
+  This reclaims unused space without deleting usage or pending Team reports.
+- **Uninstall EMP**: Run the preview command first. It does not delete files.
+  Check the configuration path and any pending Team usage before following
+  the terminal instructions. You can let Team finish reporting first. Removing
+  EMP leaves original Codex settings, sign-ins and conversations, generated
+  images, exported backups and cloud records in place.
+
 ### Settings and updates
 
 Desktop launch stores configuration in the normal per-user location:
@@ -474,6 +509,10 @@ service identity. [What is cached](sidechat-history.md#destination-budget-and-re
 
 ## Command line
 
+If EMP is running, use `EMP status`, `EMP providers list`, `EMP models list`, `EMP accounts list`, `EMP quota`, `EMP usage` or `EMP modules list`. Add `--json` for scripts. [CLI reference](cli.md)
+
+To share EMP with other apps, run `EMP serve --shared`. This starts or reuses the matching local service without printing a sign-in link or enabling a new Codex integration. To sign in later, run `EMP serve --shared --open-browser` and choose **Settings → General → App authorizations**. As with the tray action, signing in renews the browser session without changing existing grants or Gateway Keys. [Connecting an app](shared-management-api.md)
+
 Packaged builds can also run explicitly as a service.
 
 Windows:
@@ -492,8 +531,8 @@ Linux archive, from its extracted directory:
 
 EMP listens on `http://127.0.0.1:4200` by default. Use `--port` only when that port is already occupied.
 
-Start the service in the foreground for logs. Use the one-time browser URL it
-prints to open the management page. Keep the process running while using EMP.
+Keep the service running while using EMP. The plain `serve` commands above
+print a private, one-time sign-in link. Shared mode does not.
 
 ### Install from source
 
