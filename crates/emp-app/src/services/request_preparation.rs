@@ -172,18 +172,15 @@ pub(crate) fn prepare_with_config(
             )));
         }
     }
-    let tier = request.get("service_tier").and_then(Value::as_str);
-    modules
-        .check_route(&route, tier, &budget_owner)
-        .map_err(RequestPreparationError::TeamAccess)?;
-    if guardian.is_some()
+    let review = guardian.is_some()
         || (matches!(operation, RequestOperation::Responses)
-            && auto_review::is_auto_review_model(model))
-    {
+            && auto_review::is_auto_review_model(model));
+    if review {
         route = auto_review::dedicated_route(route, native_api_key, classifier)
             .map_err(RequestPreparationError::Route)?;
     }
-    let pool_model = if route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex") {
+    let pool = route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex");
+    let pool_model = if pool {
         crate::services::catalog::pool_reference(state, &config, &route.upstream_model)
     } else {
         None
@@ -191,6 +188,31 @@ pub(crate) fn prepare_with_config(
     let codex = context
         .incoming
         .is_some_and(crate::services::events::codex_client);
+    let model = route.model.value();
+    let default_fast = pool
+        && model.get("codex_default_fast") == Some(&Value::Bool(true))
+        && !model.contains_key("_emp_aggregate_source")
+        && emp_codex::merged_catalog::pool::supports_fast(
+            model.get("codex_priority"),
+            pool_model.as_ref(),
+        );
+    if default_fast
+        && codex
+        && matches!(operation, RequestOperation::Responses)
+        && !review
+        && body["service_tier"].is_null()
+        && body["generate"] != false
+        && !super::compaction::has_trailing_compaction_trigger(&body)
+        && context
+            .incoming
+            .is_some_and(|headers| super::request_facts::memory_kind(&body, headers).is_none())
+    {
+        body["service_tier"] = "priority".into();
+    }
+    modules
+        .check_route(&route, body["service_tier"].as_str(), &budget_owner)
+        .map_err(RequestPreparationError::TeamAccess)?;
+    let request = body.as_object_mut().expect("validated request");
     prepare_external_request(&config, &mut route, request, pool_model.as_ref(), codex)?;
     Ok(PreparedRequest {
         config,

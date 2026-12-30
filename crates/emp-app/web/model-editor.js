@@ -122,6 +122,10 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
       <div class="wide"><label>${tr("models.maximum_context_window")} ${help('').replace('data-shadow-help=', 'id="modal_model_context_help" data-shadow-help=')}</label><div class="input-action"><input id="modal_model_context" type="text" inputmode="numeric" pattern="[0-9]*" value="${Number(existing.context_window || 0) || ''}" data-editor-input="context"><button id="modal_model_context_inspect" type="button" class="secondary" data-editor-action="inspect" ${localClaude ? 'hidden' : ''}>${tr("models.check_model_capabilities")}</button></div><small class="muted" id="modal_model_context_evidence"></small><small class="muted" id="modal_model_context_usable">${existing.context_window ? tr("models.codex_uses", {context:compactContext(usableContext(existing))}) : ''}</small></div>
       <div class="wide"><label for="modal_model_output">${tr('models.maximum_output')} ${help(tr('models.maximum_output_help'))}</label><input id="modal_model_output" type="text" inputmode="numeric" pattern="[0-9]*" value="${Number(existing.output_limit || 0) || ''}" placeholder="${tr('models.output_default')}"></div>
       <div class="wide"><label>${tr("models.available_reasoning_levels")} ${help(tr("models.choose_the_effort_when_selecting_a_model_in_codex"))}</label><div id="modal_model_reasoning" class="modality-options">${reasoningOptions(modalReasoningLevels || [])}</div></div>
+      <div class="wide setting-row" id="modal_model_fast_row" hidden>
+        <div><div class="setting-title" id="modal_model_fast_label">${tr("models.default_fast")}</div><small class="muted" id="modal_model_fast_hint">${tr("models.default_fast_hint")}</small></div>
+        <button type="button" class="setting-switch" id="modal_model_fast" role="switch" aria-checked="false" aria-labelledby="modal_model_fast_label" aria-describedby="modal_model_fast_hint" data-editor-action="fast"></button>
+      </div>
       <div class="wide"><label>${tr("models.input_modalities")}</label><div id="modal_model_modalities" class="modality-options">${modalityOptions(inputModalities, Boolean(modelId))}</div><small class="muted" id="modal_model_vision_evidence"></small></div>
       <code id="modal_model_route" hidden></code></div>`;
     openModal(modelId ? tr("models.edit_model") : tr("add_model"), `<div id="model_editor">${body}</div>`, tr("models.save_model"), async () => { const node = $('model_editor'); await saveManualModel(config); if ($('model_editor') === node) closeModal(); }, null, navigation);
@@ -145,7 +149,10 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
     };
     root.onclick = event => {
       const action = event.target.closest('[data-editor-action]')?.dataset.editorAction;
-      if (action === 'inspect') inspectModalModel();
+      if (action === 'fast') {
+        const toggle = $('modal_model_fast');
+        toggle.ariaChecked = String(toggle.ariaChecked !== 'true');
+      } else if (action === 'inspect') inspectModalModel();
       else if (action === 'vision') testModalVision();
       else if (action === 'audio') testModalAudio();
     };
@@ -195,6 +202,8 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
     const profile = provider?.cpa === 'codex' ? state.codex_pool_models?.[id] : null;
     const model = state.models.find(item => item.id === route) || {};
     poolFast = provider?.cpa === 'codex' && (model.codex_priority ?? profile?.fast);
+    $('modal_model_fast_row').hidden = !poolFast;
+    $('modal_model_fast').ariaChecked = String(model.codex_default_fast === true);
     const input = $('modal_model_context');
     poolProfile = null;
     input.placeholder = '';
@@ -342,6 +351,8 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
       enabled:previous ? previous.enabled : true,
     };
 
+    if (poolFast && $('modal_model_fast').ariaChecked === 'true') model.codex_default_fast = true;
+    else delete model.codex_default_fast;
     if (poolProfile?.context_window) {
       model.context_window = sameRoute ? previous.context_window : 0;
       if (contextWindow) model.codex_context_window = contextWindow;

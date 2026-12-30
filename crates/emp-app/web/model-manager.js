@@ -34,8 +34,9 @@ function createProviderModelManager({getState,draftFor,$,tr,esc,api,openModal,no
       const fast = view.provider.cpa === 'codex' && (item.codex_priority ?? profile?.fast);
       const model = view.provider.cpa === 'codex' ? codexPoolPreview(item, profile || undefined) : item;
       const summary = capabilitySummary(model);
+      const speed = model.codex_default_fast ? tr('models.default_fast') : 'Fast';
       return `<div class="shadow-managed-model ${model.enabled?'':'is-hidden'}" data-managed-model="${esc(model.upstream_id)}" data-visible="${model.enabled}">
-      <div><strong>${esc(model.display_name||model.upstream_id)}</strong><small>${esc(model.upstream_id)}${model.context_window>0?' · '+tr("models.context")+compactContext(model.context_window):''}${summary?' · '+summary:''}${fast ? ' · Fast' : ''}</small></div>
+      <div><strong>${esc(model.display_name||model.upstream_id)}</strong><small>${esc(model.upstream_id)}${model.context_window>0?' · '+tr("models.context")+compactContext(model.context_window):''}${summary?' · '+summary:''}${fast ? ' · '+speed : ''}</small></div>
       <div class="shadow-model-actions">${button('toggle',model,model.enabled?'eye':'eye-off',model.enabled?tr("models.hide_model"):tr("models.show_model"),`aria-pressed="${model.enabled}"`)}${button('edit',model,'edit',tr("models.edit_model"))}${button('test',model,'test',tr("models.test_model"))}</div></div>`;
     }).join('')||`<p class="muted">${tr("models.no_matching_models_read_the_list_or_add_one")}</p>`;
   }
