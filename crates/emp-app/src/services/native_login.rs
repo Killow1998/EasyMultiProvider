@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use std::{collections::VecDeque, sync::Mutex};
 
 mod credentials;
-pub(super) mod retained;
+pub(crate) mod retained;
 pub(crate) use retained::Selection as RetainedSelection;
 
 const ATTEMPT_LIFETIME: Duration = Duration::from_secs(16 * 60);

@@ -9,13 +9,19 @@ pub(crate) mod desktop;
 mod help;
 mod history_migration;
 mod image_mcp;
+mod local;
+mod management;
 mod migrate;
+mod uninstall;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Cli {
     Version,
     Help(Option<String>),
     Control(control::Control),
+    Management(management::Query),
+    Uninstall(uninstall::Uninstall),
+    CompactLedger(uninstall::Uninstall),
     MigrateHistory {
         thread_id: String,
         json: bool,
@@ -37,6 +43,7 @@ pub(crate) enum Cli {
         host: Option<String>,
         port: Option<u16>,
         open_browser: bool,
+        shared: bool,
     },
 }
 
@@ -51,6 +58,7 @@ where
             host: None,
             port: None,
             open_browser: true,
+            shared: false,
         });
     };
     if command == "--emp-resume" {
@@ -114,17 +122,50 @@ where
         return Ok(Cli::Help(None));
     }
     let arguments = arguments.collect::<Vec<_>>();
-    if matches!(
-        command.as_str(),
-        "serve" | "doctor" | "restore" | "migrate-history"
-    ) && arguments
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    if command == "help" {
+        return match arguments.as_slice() {
+            [] => Ok(Cli::Help(None)),
+            [topic]
+                if topic == "skill"
+                    || management::Operation::named(topic).is_some()
+                    || matches!(
+                        topic.as_str(),
+                        "serve"
+                            | "doctor"
+                            | "restore"
+                            | "migrate-history"
+                            | "uninstall"
+                            | "compact-ledger"
+                    ) =>
+            {
+                Ok(Cli::Help(Some(topic.clone())))
+            }
+            _ => Err("usage: EMP help [skill | COMMAND]".to_owned()),
+        };
+    }
+    let operation = management::Operation::named(&command);
+    if (operation.is_some()
+        || matches!(
+            command.as_str(),
+            "serve" | "doctor" | "restore" | "migrate-history" | "uninstall" | "compact-ledger"
+        ))
+        && arguments
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         return Ok(Cli::Help(Some(command)));
     }
+    if let Some(operation) = operation {
+        return operation.parse(arguments.into_iter()).map(Cli::Management);
+    }
     if matches!(command.as_str(), "doctor" | "restore") {
         return control::Control::parse(&command, arguments.into_iter()).map(Cli::Control);
+    }
+    if command == "uninstall" {
+        return uninstall::Uninstall::parse(arguments.into_iter(), false).map(Cli::Uninstall);
+    }
+    if command == "compact-ledger" {
+        return uninstall::Uninstall::parse(arguments.into_iter(), true).map(Cli::CompactLedger);
     }
     if command == "migrate-history" {
         return history_migration::parse(arguments.into_iter());
@@ -136,6 +177,7 @@ where
     let mut host = None;
     let mut port = None;
     let mut open_browser = false;
+    let mut shared = false;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         let (name, inline) = argument
@@ -160,6 +202,7 @@ where
                 );
             }
             "--open-browser" if inline.is_none() => open_browser = true,
+            "--shared" if inline.is_none() => shared = true,
             _ => return Err(format!("unknown serve option: {argument}")),
         }
     }
@@ -168,6 +211,7 @@ where
         host,
         port,
         open_browser,
+        shared,
     })
 }
 
@@ -208,7 +252,10 @@ fn serve(
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        if launch == Launch::Login || !crate::startup_recovery::recoverable(&error) {
+        if launch == Launch::Login
+            || launch.shared()
+            || !crate::startup_recovery::recoverable(&error)
+        {
             return Err(error);
         }
         let external_key = crate::startup_recovery::external_key();
@@ -318,7 +365,7 @@ pub(crate) fn run() -> Result<ExitCode, String> {
         Cli::Version => print!("EMP {VERSION}{}", if cfg!(windows) { "\r\n" } else { "\n" }),
         Cli::Help(command) => {
             let message = help::text(command.as_deref());
-            if cfg!(windows) {
+            if cfg!(windows) && command.as_deref() != Some("skill") {
                 print!("{}", message.replace('\n', "\r\n"));
             } else {
                 print!("{message}");
@@ -328,6 +375,9 @@ pub(crate) fn run() -> Result<ExitCode, String> {
             serve(None, None, None, Launch::Login).map_err(|error| serve_error(&error, true))?
         }
         Cli::Control(command) => return command.run(),
+        Cli::Management(query) => return query.run(),
+        Cli::Uninstall(command) => return command.run(),
+        Cli::CompactLedger(command) => return command.compact_ledger(),
         Cli::ImageMcp { base_url, key_file } => image_mcp::run(&base_url, &key_file)?,
         Cli::ClaudeTurnComplete(path) => {
             std::fs::write(path, b"complete").map_err(|error| error.to_string())?;
@@ -364,9 +414,12 @@ pub(crate) fn run() -> Result<ExitCode, String> {
             host,
             port,
             open_browser,
+            shared,
         } => {
             let path = config.clone().unwrap_or_else(emp_state::config_path);
-            let launch = if !open_browser {
+            let launch = if shared {
+                Launch::Shared { open_browser }
+            } else if !open_browser {
                 Launch::Server
             } else if config.is_none() && host.is_none() && port.is_none() {
                 Launch::Desktop
@@ -375,7 +428,7 @@ pub(crate) fn run() -> Result<ExitCode, String> {
             };
             if let Err(error) = serve(config, host, port, launch) {
                 let message = serve_error(&error, true);
-                if open_browser && crate::tray::available() {
+                if open_browser && !shared && crate::tray::available() {
                     let english = emp_state::load_configuration(Some(&path))
                         .is_ok_and(|config| config["language"] == "en");
                     crate::tray::startup_error(&serve_error(&error, english), english);

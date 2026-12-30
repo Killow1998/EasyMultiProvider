@@ -1,3 +1,5 @@
+mod storage;
+
 use super::management::read_route;
 use crate::{
     api::{catalog, inspection, integration, runtime},
@@ -8,6 +10,7 @@ use std::sync::Arc;
 
 pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
     Router::new()
+        .merge(storage::routes())
         .route("/api/config", read_route(catalog::read_configuration))
         .route(
             "/api/integration",

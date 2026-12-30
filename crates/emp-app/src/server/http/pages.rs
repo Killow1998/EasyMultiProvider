@@ -28,6 +28,7 @@ enum PageRead {
     Health(Option<String>),
     Icon { source: bool },
     Guide(String),
+    Skill(&'static crate::skill::Asset),
     Asset(HttpReply),
 }
 
@@ -47,7 +48,10 @@ impl PageRead {
             _ if path.starts_with("/guide/") || path.starts_with("/assets/tutorial-") => {
                 Self::Guide(path.to_owned())
             }
-            _ => Self::Asset(web::asset_reply(path)?),
+            _ => match path.strip_prefix("/skill/") {
+                Some(name) => Self::Skill(crate::skill::asset(name)?),
+                None => Self::Asset(web::asset_reply(path)?),
+            },
         };
         Some(page_origin(request, port).map(|()| page))
     }
@@ -77,6 +81,11 @@ impl PageRead {
                     .with_header("Cache-Control", "no-cache")
             }
             Self::Guide(path) => guide_assets::asset_reply(&path).ok_or(EntryError::NotFound)?,
+            Self::Skill(asset) => {
+                HttpReply::new(200, asset.body().map_err(|_| EntryError::internal())?)
+                    .with_content_type(asset.mime)
+                    .with_header("Cache-Control", "no-cache")
+            }
             Self::Asset(reply) => reply,
         })
     }
@@ -101,6 +110,7 @@ pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
         .route("/healthz", get(read).post(read).delete(read))
         .route("/guide/", get(read))
         .route("/guide/{*path}", get(read))
+        .route("/skill/{*path}", get(read))
         .route("/assets/", get(read))
         .route("/assets/{*path}", get(read))
 }

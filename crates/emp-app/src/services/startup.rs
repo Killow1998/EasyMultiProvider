@@ -15,6 +15,18 @@ pub(crate) fn reconcile(state: &ServerState) -> Result<(), ()> {
 }
 
 pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()> {
+    reconcile_at(state, base_url, true)
+}
+
+pub(crate) fn recover_existing(state: &ServerState) -> Result<(), ()> {
+    reconcile_at(state, &state.base_url, false)
+}
+
+fn reconcile_at(
+    state: &ServerState,
+    base_url: &str,
+    allow_new_integration: bool,
+) -> Result<(), ()> {
     let integration = &state.backend.integration;
     let manager = &integration.manager;
     let _operation = manager.operation_lock().map_err(|_| ())?;
@@ -99,6 +111,9 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
             mark_pending(state, "emp", "EMP configuration applied")?;
         }
         let _ = catalog::retry_catalog_publication(state);
+    }
+    if !allow_new_integration {
+        return Ok(());
     }
     let auto_enable = state
         .backend

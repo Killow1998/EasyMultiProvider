@@ -1,5 +1,5 @@
 pub(crate) mod instance;
-mod login;
+pub(crate) mod login;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod memory;
 mod resources;
@@ -73,8 +73,12 @@ impl ServerHandle {
         session.token().to_owned()
     }
 
-    fn reconcile_startup(&self) {
-        let result = crate::services::startup::reconcile(&self.state);
+    fn reconcile_startup(&self, launch: Launch) {
+        let result = if launch.shared() {
+            crate::services::startup::recover_existing(&self.state)
+        } else {
+            crate::services::startup::reconcile(&self.state)
+        };
         self.state.backend.diagnostics.journal.event(
             if result.is_ok() { "info" } else { "warning" },
             "startup_reconcile",
@@ -105,6 +109,7 @@ pub(crate) fn after_ready(
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Launch {
     Server,
+    Shared { open_browser: bool },
     Desktop,
     CustomDesktop,
     Login,
@@ -112,7 +117,18 @@ pub(crate) enum Launch {
 
 impl Launch {
     pub(crate) fn opens_browser(self) -> bool {
-        matches!(self, Self::Desktop | Self::CustomDesktop)
+        matches!(
+            self,
+            Self::Desktop | Self::CustomDesktop | Self::Shared { open_browser: true }
+        )
+    }
+
+    pub(crate) fn shared(self) -> bool {
+        matches!(self, Self::Shared { .. })
+    }
+
+    pub(crate) fn desktop(self) -> bool {
+        matches!(self, Self::Desktop | Self::CustomDesktop | Self::Login)
     }
 }
 
@@ -131,21 +147,21 @@ pub(crate) fn run_server(
     if launch == Launch::Login && !resume.as_ref().is_some_and(login::LoginItem::registered) {
         return Ok(());
     }
-    let result = ServerHandle::start_with_config_options_and_browser(
+    let result = ServerHandle::start_for_launch(
         host,
         port,
         &config_path,
         "codex",
         emp_state::config::configured_codex_home().join("auth.json"),
-        launch != Launch::Server,
+        launch,
         markers,
     );
     let (server, signals) = match result {
         Err(AppError::ServiceOwned) if launch == Launch::Login => return Ok(()),
         Err(AppError::ServiceOwned)
             if !updating
-                && launch.opens_browser()
-                && crate::cli::desktop::reopen_healthy(&config_path, port) =>
+                && (launch.opens_browser() || launch.shared())
+                && crate::cli::desktop::reuse_healthy(&config_path, port, launch) =>
         {
             return Ok(());
         }
@@ -171,33 +187,58 @@ fn run_started_server(
 ) -> Result<(), AppError> {
     let pending = server.state.lifecycle.updates().manager.startup_pending();
     let mut restore = shutdown::RestoreBeforeExit::new(Arc::clone(&server.state));
+    if crate::services::storage::bind(
+        &server.state.backend.configuration.config_path,
+        &server.state.backend.codex.home,
+    )
+    .is_err()
+    {
+        server.state.backend.diagnostics.journal.event(
+            "warning",
+            "storage_owner_unavailable",
+            &serde_json::json!({}),
+        );
+    }
     if !pending {
+        if crate::skill::sync(&server.state.backend.configuration.config_path).is_err() {
+            server.state.backend.diagnostics.journal.event(
+                "warning",
+                "skill_sync_failed",
+                &serde_json::json!({}),
+            );
+        }
         crate::services::catalog::refresh_backend_routes(&server.state);
-        server.reconcile_startup();
+        server.reconcile_startup(launch);
     }
     let external_exit = server.state.backend.transport.runtime.block_on(async {
         let local_addr = server.local_addr;
         println!("EMP listening on http://{local_addr}");
-        println!(
-            "Configuration file: {}",
-            server.state.backend.configuration.config_path.display()
-        );
-        println!(
-            "Network proxy: {}",
-            server
-                .state
-                .backend
-                .transport
-                .support_network
-                .source_at_startup
-        );
         let bootstrap_url = server.bootstrap_url();
-        println!("Open in browser: {bootstrap_url}");
+        if !launch.shared() {
+            println!(
+                "Configuration file: {}",
+                server.state.backend.configuration.config_path.display()
+            );
+            println!(
+                "Network proxy: {}",
+                server
+                    .state
+                    .backend
+                    .transport
+                    .support_network
+                    .source_at_startup
+            );
+            println!("Open in browser: {bootstrap_url}");
+        }
         if launch.opens_browser() && !updating && !crate::cli::desktop::open_browser(&bootstrap_url)
         {
-            println!("Browser did not open automatically; use the URL above.");
+            if launch.shared() {
+                eprintln!("Could not open the management page. Check the default browser.");
+            } else {
+                println!("Browser did not open automatically; use the URL above.");
+            }
         }
-        if launch == Launch::Server || !crate::tray::wait(Arc::clone(&server.state)) {
+        if !launch.desktop() || !crate::tray::wait(Arc::clone(&server.state)) {
             server.state.wait_for_shutdown().await;
         }
         signals.external_exit()

@@ -1,3 +1,5 @@
+mod cli;
+
 use crate::support::{
     self, Emp, NATIVE_TOKEN, PROVIDER_KEY, Upstream, Workspace, emp_command, write_file,
 };

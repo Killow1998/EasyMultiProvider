@@ -18,6 +18,7 @@ fn cli_accepts_optional_config() {
             host: Some("127.0.0.1".to_owned()),
             port: Some(0),
             open_browser: false,
+            shared: false,
         }
     );
 }
@@ -31,6 +32,7 @@ fn desktop_launch_defers_config_selection_to_shared_state_resolver() {
             host: None,
             port: None,
             open_browser: true,
+            shared: false,
         }
     );
 }

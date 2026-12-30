@@ -1,0 +1,4 @@
+interface:
+  display_name: "EMP Management"
+  short_description: "用 EMP 原生 CLI 和本机 API 查询状态、管理服务或按应用授权接入"
+  default_prompt: "使用 $emp-management 查询指定 EMP 实例的集成状态和服务概况，不修改配置。"

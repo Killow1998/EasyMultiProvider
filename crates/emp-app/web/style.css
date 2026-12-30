@@ -434,6 +434,60 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 @media(max-width:500px){.request-route{grid-template-columns:minmax(0,1fr);gap:7px}.request-route-arrow{transform:rotate(90deg);line-height:16px}.request-receipt{padding:12px}.setting-row{gap:10px}}
 .setting-row:last-child{border-bottom:0}
 .setting-row>div{min-width:0}
+.storage-view{display:grid;gap:14px}
+.storage-overview{background:var(--panel-soft);border:1px solid var(--border);border-radius:10px;padding:16px}
+.storage-overview-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+.storage-overview-head h3{margin:0 0 3px;color:var(--muted);font-size:13px;font-weight:500}
+.storage-overview-head strong{font-size:clamp(24px,5vw,32px);font-weight:650;line-height:1.15;letter-spacing:-.025em}
+.storage-view strong{font-variant-numeric:tabular-nums}
+.storage-view [data-storage-refresh][aria-disabled=true]{cursor:wait;opacity:.6}
+.storage-message{margin:0 0 8px;font-size:13px}
+.storage-message:empty{position:absolute;margin:0}
+.storage-error{color:var(--danger-text);overflow-wrap:anywhere}
+.storage-bar{display:flex;height:16px;overflow:hidden;border-radius:5px;background:var(--border)}
+.storage-bar span{flex:none;background:var(--storage-color)}
+.storage-view [data-storage-group="executable"]{--storage-color:#4779d9}
+.storage-view [data-storage-group="activity"]{--storage-color:#198b78}
+.storage-view [data-storage-group="media"]{--storage-color:#a56cbe}
+.storage-view [data-storage-group="records"]{--storage-color:#bf832c}
+.storage-view [data-storage-group="app_data"]{--storage-color:#738398}
+.storage-view [data-storage-group="unlisted"]{--storage-color:var(--border-strong)}
+.storage-legend{display:flex;flex-wrap:wrap;gap:10px 24px;margin:12px 0 0;padding:0;list-style:none}
+.storage-legend li{display:grid;grid-template-columns:8px minmax(0,1fr);align-items:center;gap:1px 7px;min-width:0;font-size:13px;color:var(--muted)}
+.storage-legend strong{grid-column:2;font-weight:600;color:var(--text)}
+.storage-swatch{display:inline-block;flex:none;width:8px;height:8px;border-radius:50%;background:var(--storage-color)}
+.storage-note{margin:10px 0 0;font-size:12px;overflow-wrap:anywhere}
+.storage-warning{color:var(--warning)}
+.storage-details{border:1px solid var(--border);border-radius:8px}
+.storage-details>summary{padding:10px 12px;cursor:pointer;font-weight:600;border-radius:7px}
+.storage-details>summary::marker{color:var(--muted)}
+.storage-details>summary:hover{background:var(--secondary-hover)}
+.storage-details>summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.storage-breakdown{padding:0 12px 4px}
+.storage-breakdown h4{display:flex;align-items:center;gap:7px;border-top:1px solid var(--border);margin:0;padding:10px 0 4px;font-size:12px;color:var(--muted);font-weight:600}
+.storage-breakdown dl{margin:0 0 8px}
+.storage-breakdown dl>div{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:8px;padding:4px 0}
+.storage-breakdown dt{overflow-wrap:anywhere}
+.storage-breakdown dd{display:flex;justify-content:flex-end;align-items:baseline;gap:12px;margin:0;font-size:13px;text-align:end}
+.storage-breakdown dd span{color:var(--muted);font-size:12px}
+.storage-breakdown dd strong{font-weight:500}
+.storage-block{margin-top:14px}
+.storage-block:first-child{margin-top:0}
+.storage-block h3{margin:0 0 7px}
+.storage-locations{border:1px solid var(--border);border-radius:8px}
+.storage-location{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;padding:9px 12px}
+.storage-location + .storage-location{border-top:1px solid var(--border)}
+.storage-location-label{font-weight:500;font-size:13px}
+.storage-location code{color:var(--muted);font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}
+.storage-view button{min-height:32px;height:auto;padding:8px 10px;font-size:13px;white-space:normal;line-height:1.2}
+.storage-view button[data-icon]::before{flex:none}
+.storage-actions{display:flex;flex-wrap:wrap;gap:6px}
+.storage-actions button{max-width:100%}
+@media(max-width:500px){
+  .storage-overview{padding:12px}
+  .storage-legend{column-gap:15px}
+  .storage-breakdown dd{gap:7px}
+}
 .collaboration-setting{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:20px}
 .collaboration-setting>div{max-width:100%}
 .collaboration-setting .setting-help{white-space:normal;overflow:visible;overflow-wrap:break-word}

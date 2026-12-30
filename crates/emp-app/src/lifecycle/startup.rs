@@ -1,4 +1,4 @@
-use super::{ServerHandle, UpdateStartupMarkers, after_ready, signals::ExitSignals};
+use super::{Launch, ServerHandle, UpdateStartupMarkers, after_ready, signals::ExitSignals};
 use crate::app::{BackendSources, BackendState, ServerState};
 use crate::cli::is_loopback;
 use crate::error::AppError;
@@ -29,7 +29,7 @@ struct StartupContext<'a> {
     config_path: &'a Path,
     codex_binary: &'a str,
     native_auth_path: PathBuf,
-    open_browser: bool,
+    launch: Launch,
     markers: UpdateStartupMarkers,
     http_client_override: Option<emp_transport::HttpClient>,
     admission: ConnectionAdmissionConfig,
@@ -84,7 +84,7 @@ impl ServerHandle {
             config_path,
             codex_binary,
             native_auth_path,
-            open_browser: false,
+            launch: Launch::Server,
             markers: UpdateStartupMarkers::default(),
             http_client_override,
             admission: ConnectionAdmissionConfig::default(),
@@ -108,7 +108,7 @@ impl ServerHandle {
             config_path,
             codex_binary,
             native_auth_path,
-            open_browser: false,
+            launch: Launch::Server,
             markers: UpdateStartupMarkers::default(),
             http_client_override: None,
             admission: ConnectionAdmissionConfig::default(),
@@ -118,13 +118,13 @@ impl ServerHandle {
         })
     }
 
-    pub(super) fn start_with_config_options_and_browser(
+    pub(super) fn start_for_launch(
         host: IpAddr,
         port: u16,
         config_path: &Path,
         codex_binary: &str,
         native_auth_path: PathBuf,
-        open_browser: bool,
+        launch: Launch,
         markers: UpdateStartupMarkers,
     ) -> Result<(Self, ExitSignals), AppError> {
         let (handle, signals) = Self::start_with_workers(
@@ -134,7 +134,7 @@ impl ServerHandle {
                 config_path,
                 codex_binary,
                 native_auth_path,
-                open_browser,
+                launch,
                 markers,
                 http_client_override: None,
                 admission: ConnectionAdmissionConfig::default(),
@@ -165,7 +165,7 @@ impl ServerHandle {
             config_path,
             codex_binary,
             native_auth_path,
-            open_browser: false,
+            launch: Launch::Server,
             markers: UpdateStartupMarkers::default(),
             http_client_override: None,
             admission: ConnectionAdmissionConfig::default(),
@@ -190,7 +190,7 @@ impl ServerHandle {
             config_path,
             codex_binary,
             native_auth_path,
-            open_browser: false,
+            launch: Launch::Server,
             markers: UpdateStartupMarkers::default(),
             http_client_override: Some(client),
             admission: ConnectionAdmissionConfig::default(),
@@ -217,7 +217,7 @@ impl ServerHandle {
             config_path,
             codex_binary: "missing-test-codex",
             native_auth_path,
-            open_browser: false,
+            launch: Launch::Server,
             markers: UpdateStartupMarkers::default(),
             http_client_override: None,
             admission,
@@ -261,7 +261,7 @@ impl ServerHandle {
         };
         let owner = match owner {
             Ok(owner) => Arc::new(owner),
-            Err(AppError::ServiceOwned) if context.open_browser => {
+            Err(AppError::ServiceOwned) if context.launch != Launch::Server => {
                 diagnostics.journal.abandon_unowned(
                     "info",
                     "desktop_instance_busy",
@@ -398,7 +398,7 @@ impl ServerHandle {
             config_path,
             codex_binary,
             native_auth_path,
-            open_browser,
+            launch,
             markers,
             http_client_override,
             admission,
@@ -435,7 +435,7 @@ impl ServerHandle {
                             config_path,
                             crate::VERSION,
                             local_addr,
-                            open_browser,
+                            launch,
                             markers.rolled_back,
                             update != Startup::Normal,
                             move || {

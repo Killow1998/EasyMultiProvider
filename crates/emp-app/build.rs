@@ -2,6 +2,17 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    let contract = "../../skills/emp-management/references/openapi.json";
+    println!("cargo:rerun-if-changed={contract}");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("openapi.json.gz");
+    let mut encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(out).expect("create embedded management contract"),
+        flate2::Compression::default(),
+    );
+    let mut source = std::fs::File::open(contract).expect("open management contract");
+    std::io::copy(&mut source, &mut encoder).expect("compress management contract");
+    encoder.finish().expect("finish management contract");
+
     println!("cargo:rerun-if-env-changed=EMP_PACKAGE_RESOURCE");
     println!("cargo:rerun-if-env-changed=EMP_REQUIRE_WINDOWS_RESOURCES");
 
