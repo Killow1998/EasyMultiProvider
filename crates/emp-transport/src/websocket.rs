@@ -11,7 +11,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use client::{AsyncClientWebSocket, UploadReply, WebSocketUpload};
+pub use client::{AsyncClientWebSocket, UploadReply, WebSocketPeerClose, WebSocketUpload};
 pub use frame::WebSocketEvent;
 pub use local::LocalWebSocket;
 pub use network::WebSocketHandshake;

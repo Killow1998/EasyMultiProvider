@@ -335,6 +335,11 @@ impl Feedback {
                 .map(Continuation::Completed),
             _ => None,
         };
+        let operation = match event["session_kind"].as_str() {
+            Some("composer_predictions") => "composer_predictions",
+            Some("sidechat") => "sidechat",
+            _ => operation,
+        };
         let class = &event["error_class"];
         let cause = if event["failure_reason"] == "upstream_disconnected" {
             Some(Cause::Network)

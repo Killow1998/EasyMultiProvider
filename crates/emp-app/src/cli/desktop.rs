@@ -93,55 +93,33 @@ fn system_directory_from_root(root: Option<std::ffi::OsString>) -> std::path::Pa
     root.join("System32")
 }
 
-pub(crate) fn reopen_healthy(config: &std::path::Path, port: u16) -> bool {
-    use crate::lifecycle::instance::{CHALLENGE, PROOF, proof};
+pub(crate) fn reuse_healthy(
+    config: &std::path::Path,
+    port: u16,
+    mode: crate::lifecycle::Launch,
+) -> bool {
     let config = emp_state::config::resolve_user_path(config);
-    let Some(expected) = (|| {
-        let challenge = crate::util::random_hex(16).ok()?;
-        let key = emp_state::gateway_key::read(&config.parent()?.join("state/gateway-key")).ok()?;
-        Some((proof(&config, &key, &challenge)?, challenge))
-    })() else {
+    let Ok(core) = super::local::LocalCore::connect(&config, port) else {
         return false;
     };
-    use crate::http::response::HEALTH_JSON_BYTES;
-    use emp_transport::{HttpClient, HttpClientPolicy, HttpMethod, ProxyPolicy, TimeoutPolicy};
+    if !mode.opens_browser() {
+        return true;
+    }
+    if mode.shared() {
+        match core.open_management(&config) {
+            Ok(true) => return true,
+            Ok(false) => {
+                eprintln!("Could not open the management page. Check the default browser.")
+            }
+            Err(error) => eprintln!("{}", error.message()),
+        }
+        return true;
+    }
     let url = format!("http://127.0.0.1:{port}/");
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return false;
-    };
-    let check = async {
-        let client = HttpClient::new(HttpClientPolicy::new(
-            ProxyPolicy::explicit(None),
-            TimeoutPolicy::default(),
-        ))?;
-        let response = client
-            .open(
-                HttpMethod::Get,
-                &format!("{url}healthz"),
-                [(CHALLENGE.to_owned(), expected.1)].into(),
-                None,
-                false,
-            )
-            .await?;
-        Ok::<_, emp_transport::HttpTransportError>(
-            response.status() == 200
-                && response.header(PROOF) == Some(expected.0.as_str())
-                && response.read_limited(HEALTH_JSON_BYTES.len()).await? == HEALTH_JSON_BYTES,
-        )
-    };
-    let healthy = matches!(
-        runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(2), check).await
-        }),
-        Ok(Ok(true))
-    );
-    if healthy && !open_browser(&url) {
+    if !open_browser(&url) {
         println!("EMP is already running. Open in browser: {url}");
     }
-    healthy
+    true
 }
 
 pub(crate) fn open_browser(url: &str) -> bool {

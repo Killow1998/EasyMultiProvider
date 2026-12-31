@@ -365,6 +365,14 @@ impl Workspace {
 }
 
 pub(super) fn run(args: &[String]) -> std::result::Result<(), String> {
+    if let [command, state_arg, state, to_arg, file] = args
+        && command == "backup"
+        && state_arg == "--state"
+        && to_arg == "--to"
+    {
+        return backup::export(Path::new(state), Path::new(file), &workspace_password()?)
+            .map_err(|error| error.1.into());
+    }
     if let [command, state_arg, state, from_arg, file] = args
         && command == "restore"
         && state_arg == "--state"
@@ -375,10 +383,10 @@ pub(super) fn run(args: &[String]) -> std::result::Result<(), String> {
             .map_err(|error| error.1.into());
     }
     let [command, state_arg, state, listen_arg, address] = args else {
-        return Err("usage: empt-server serve --state DIR --listen 127.0.0.1:PORT".into());
+        return Err("usage: empt-server serve --state DIR --listen 127.0.0.1:PORT | backup --state DIR --to FILE | restore --state DIR --from FILE".into());
     };
     if command != "serve" || state_arg != "--state" || listen_arg != "--listen" {
-        return Err("usage: empt-server serve --state DIR --listen 127.0.0.1:PORT".into());
+        return Err("usage: empt-server serve --state DIR --listen 127.0.0.1:PORT | backup --state DIR --to FILE | restore --state DIR --from FILE".into());
     }
     let address: SocketAddr = address.parse().map_err(|_| "Invalid loopback address")?;
     if !address.ip().is_loopback() {

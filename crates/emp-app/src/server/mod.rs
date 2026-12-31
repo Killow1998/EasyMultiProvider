@@ -243,6 +243,7 @@ fn http_router(state: Arc<ServerState>) -> Router {
             .merge(http::local_writes::routes())
             .merge(http::usage::routes())
             .merge(http::settings::routes())
+            .merge(http::external_management::routes())
             .merge(http::feedback::routes())
             .merge(http::catalog::routes())
             .merge(http::updates::routes())

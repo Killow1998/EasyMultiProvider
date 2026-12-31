@@ -142,7 +142,14 @@ fn pack(
         Ok(())
     };
     for unit in units {
-        let projected = unit.iter().cloned().map(summary_item).collect::<Vec<_>>();
+        let visible = unit
+            .iter()
+            .filter(|item| crate::wire::visible_candidate(item));
+        let projected = visible
+            .clone()
+            .cloned()
+            .map(summary_item)
+            .collect::<Vec<_>>();
         let cost = estimate_items(&projected).ok_or(oversize)?;
         if cost <= input_budget {
             append(projected, cost)?;
@@ -151,7 +158,7 @@ fn pack(
         if !unit.iter().any(tool_record) {
             return Err(oversize);
         }
-        for (source, item) in unit.iter().zip(projected) {
+        for (source, item) in visible.zip(projected) {
             let cost = estimate_items(std::slice::from_ref(&item)).ok_or(oversize)?;
             if cost <= input_budget {
                 append(vec![item], cost)?;

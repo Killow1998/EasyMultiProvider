@@ -185,17 +185,8 @@ def main():
         assert post('/api/integration/restore')['history_restore']['report']['threads_repaired'] == 0
         assert fingerprints == [(item[1].stat().st_mtime_ns, hashlib.sha256(item[1].read_bytes()).hexdigest()) for item in [idle, busy]]
         repair_root = home / 'easy-multi-provider/integration/history-repair'
-        originals = {item[0]: item[2] for item in [idle, busy]}
-        backed_up = set()
-        for manifest_path in repair_root.glob('repair-*/manifest.json'):
-            manifest = json.loads(manifest_path.read_text())
-            assert manifest['status'] == 'committed'
-            for entry in manifest['entries']:
-                backup = home / entry['backup']
-                assert backup.read_bytes() == originals[entry['thread_id']]
-                backed_up.add(entry['thread_id'])
-        assert backed_up == set(originals)
-        checks.append('Backups are byte-exact; native opaque state/tool pairs survive; a second restore makes no history writes')
+        assert not any(repair_root.iterdir())
+        checks.append('Committed backups are retired; original prefixes and native opaque state/tool pairs survive; a second restore makes no history writes')
 
         post('/api/integration/enable')
         on_quit = history(home, '3')

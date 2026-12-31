@@ -97,6 +97,10 @@ cd EMP
 
 ### 命令行与配置恢复
 
+无需打开浏览器。用 `EMP status` 查看运行状态，用 `EMP models list --json` 列出模型。[命令行用法](docs/cli.md) · [接入其他应用](docs/shared-management-api.md)
+
+让 Agent 运行 `EMP help skill`，即可离线阅读内置的[管理 Skill](skills/emp-management/SKILL.md)。EMP 运行时也可直接读取 `http://127.0.0.1:4200/skill/SKILL.md`，自定义端口请相应替换。无需导出或安装插件。
+
 [从终端运行 EMP](docs/user-guide.zh-CN.md#命令行) · [查找配置目录](docs/user-guide.zh-CN.md#设置位置与更新) · [配置无法读取时如何恢复](docs/user-guide.zh-CN.md#配置恢复)
 
 ## 使用教程

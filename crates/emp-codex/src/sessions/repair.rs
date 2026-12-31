@@ -1,4 +1,4 @@
-//! Reversible, append-only conversion of EMP portable checkpoints for native Codex.
+//! Transactional, append-only conversion of EMP portable checkpoints for native Codex.
 use crate::sessions::read::uuid_shape;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 const REPAIR_DIRECTORY: &str = "easy-multi-provider/integration/history-repair";
 
 mod checkpoint;
+mod cleanup;
 mod coordination;
 mod inventory;
 mod paths;
@@ -17,6 +18,7 @@ mod replay;
 mod selection;
 mod spool;
 mod transaction;
+pub use cleanup::{BackupCleanupReport, clean_committed_backups};
 pub use coordination::HistoryRepairLock;
 use coordination::{
     COORDINATION_LOCK, LOCK_DIRECTORY, acquire_coordination_lock, probe_codex_writers,
@@ -202,7 +204,10 @@ fn ensure_repair_root(home: &Path) -> Result<PathBuf, HistoryRepairError> {
         };
         current.push(name);
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Ok(metadata)
+                if emp_files::filesystem::metadata_is_link_or_reparse(&metadata)
+                    || !metadata.is_dir() =>
+            {
                 return Err(HistoryRepairError::new("repair_directory_unsafe"));
             }
             Ok(_) => {}

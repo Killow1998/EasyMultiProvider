@@ -5,7 +5,6 @@ use crate::services::compaction::summary_output;
 use crate::util::projection_ids;
 use emp_domain::ResolvedRoute;
 use emp_router::RouterError;
-use emp_router::project_external_payload;
 use emp_router::protocol_candidates;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -54,6 +53,7 @@ fn assess_destination_context(
     candidate: &ResolvedRoute,
     body: &Value,
     budget: WindowBudget,
+    project: impl FnOnce(&ResolvedRoute, &Value) -> Result<Value, RouterError>,
 ) -> Result<emp_context::context::ContextAssessment, DestinationPrepareError> {
     if crate::services::claude_cli::selected(candidate) {
         return crate::services::claude_cli::assess_context(candidate, body)
@@ -67,7 +67,7 @@ fn assess_destination_context(
         )
         .map_err(DestinationPrepareError::WebSocket)?
     } else {
-        project_external_payload(candidate, body).map_err(DestinationPrepareError::Router)?
+        project(candidate, body).map_err(DestinationPrepareError::Router)?
     };
     if budget.prior_estimate.is_some() {
         return Ok(emp_context::context::assess_with_input_estimate(
@@ -108,8 +108,20 @@ pub(crate) fn prepare_destination_context(
     let candidate = route
         .with_protocol(protocol)
         .map_err(|_| DestinationPrepareError::History("destination_protocol_invalid"))?;
-    let assessment =
-        assess_destination_context(&candidate, context_guard_body(&body).as_ref(), budget)?;
+    let input = &body["input"];
+    let has_scoped_state = emp_protocol::is_deepseek_reasoning_state(input)
+        || input
+            .as_array()
+            .is_some_and(|items| items.iter().any(emp_protocol::is_deepseek_reasoning_state));
+    let assess = |body: &Value, budget| {
+        assess_destination_context(
+            &candidate,
+            context_guard_body(body).as_ref(),
+            budget,
+            |route, body| super::external::project_context_payload(state, route, body, incoming),
+        )
+    };
+    let assessment = assess(&body, budget)?;
     let reused_usage = budget.prior_estimate.take().is_some();
     if let Some(bytes) = assessment
         .input_estimate
@@ -177,9 +189,21 @@ pub(crate) fn prepare_destination_context(
             )
         }),
         &mut stats,
-        |request| {
-            assess_destination_context(&candidate, context_guard_body(request).as_ref(), budget)
-                .is_ok_and(|assessment| !assessment.blocked())
+        has_scoped_state.then_some(emp_context::context::ScopedState {
+            matches: emp_protocol::is_deepseek_reasoning_state,
+            keep_in_tail: emp_router::preserves_deepseek_reasoning(&candidate),
+        }),
+        |request, summary_reserve| {
+            assess(request, budget).is_ok_and(|assessment| {
+                !assessment.blocked()
+                    && (summary_reserve == 0
+                        || assessment
+                            .input_estimate
+                            .zip(assessment.safe_input_limit)
+                            .is_some_and(|(input, limit)| {
+                                input.saturating_add(summary_reserve) <= limit
+                            }))
+            })
         },
         |summary_body| {
             let (ids, request_id) = match (projection_ids(), crate::util::random_hex(8)) {
@@ -265,8 +289,7 @@ pub(crate) fn prepare_destination_context(
             .take()
             .unwrap_or(DestinationPrepareError::History(reason))
     })?;
-    let final_assessment =
-        assess_destination_context(&candidate, context_guard_body(&compacted).as_ref(), budget)?;
+    let final_assessment = assess(&compacted, budget)?;
     if final_assessment.blocked() {
         return Err(DestinationPrepareError::Context(final_assessment.into()));
     }

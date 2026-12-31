@@ -71,7 +71,16 @@ fn request_error(message: &'static str) -> ProtocolError {
 mod chat_request;
 mod chat_text;
 mod tool_definitions;
-pub use chat_request::responses_to_chat;
+pub use chat_request::{responses_to_chat, responses_to_chat_with_reasoning};
+
+pub const DEEPSEEK_REASONING_TOKEN_PREFIX: &str = "emp-ds1:";
+
+pub fn is_deepseek_reasoning_state(item: &Value) -> bool {
+    item["type"] == "reasoning"
+        && item["encrypted_content"]
+            .as_str()
+            .is_some_and(|value| value.starts_with(DEEPSEEK_REASONING_TOKEN_PREFIX))
+}
 pub mod anthropic_projection;
 pub mod collaboration;
 pub mod context_error;

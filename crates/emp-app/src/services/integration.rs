@@ -3,7 +3,7 @@ pub(crate) mod enable;
 pub(crate) mod endpoint;
 mod restore;
 use emp_codex::configuration::IntegrationManager;
-pub(crate) use restore::restore_native_configuration;
+pub(crate) use restore::{HistoryRestore, restore_native_configuration};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::ServerState;
@@ -313,6 +313,12 @@ pub(crate) fn activate(state: &ServerState) -> Result<(), ()> {
     });
     if applied.is_err() {
         let _ = integration.release_overrides(&integration.manager);
+    } else if crate::services::storage::record_integration_owner(state).is_err() {
+        state.backend.diagnostics.journal.event(
+            "warning",
+            "storage_integration_owner_unavailable",
+            &serde_json::json!({}),
+        );
     }
     applied
 }

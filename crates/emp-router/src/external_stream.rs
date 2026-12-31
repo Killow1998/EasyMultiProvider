@@ -2,12 +2,26 @@ use super::*;
 
 impl ExternalStream {
     pub async fn next_event(&mut self) -> Result<Option<StreamResponseEvent>, RouterError> {
-        while let Some(event) = self.next_projected_event().await? {
+        while let Some(mut event) = self.next_projected_event().await? {
             if let Some(context) = &self.gemini
                 && event.event == "response.output_item.done"
                 && let Some(item) = event.body.get("item")
             {
                 context.remember(item)?;
+            }
+            if let Some(context) = &mut self.deepseek_reasoning {
+                if let Some(item) = event.body.get_mut("item") {
+                    context.protect_item(item, event.event == "response.output_item.done");
+                }
+                if let Some(response) = event.body.get_mut("response") {
+                    context.protect_response(
+                        response,
+                        matches!(
+                            event.event.as_str(),
+                            "response.completed" | "response.incomplete"
+                        ),
+                    );
+                }
             }
             let Some(projected) = self
                 .output

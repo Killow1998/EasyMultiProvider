@@ -448,6 +448,13 @@ no prompts, completions, credentials or conversation histories are stored.
 An accounting write failure is logged and shown in the usage view without
 failing the model request. The UI/API requires the existing management session.
 
+New ledgers store each event-to-session pair once using its composite key.
+For an existing ledger, quit that EMP instance and run `EMP compact-ledger`
+(with the same `--config` if applicable). This rebuilds the session mapping in
+a transaction, then uses SQLite VACUUM to reclaim free pages. Allow temporary
+disk space for the rebuild. The command reports actual bytes before and after;
+it does not expire usage, delivery receipts, or pending Team reports.
+
 Existing accounts, config and quota databases are not migrated. An older
 nonempty usage database is backed up as `usage.pre-v011.sqlite3` before adding
 the history index columns; SQLite commits schema and checkpoint changes

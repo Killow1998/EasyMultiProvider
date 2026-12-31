@@ -92,6 +92,7 @@ pub(crate) struct BackendState {
     pub(crate) aggregate_availability: crate::modules::AggregateAvailability,
     pub(crate) memory_status: crate::services::memory_routing::MemoryStatus,
     pub(crate) management_events: Arc<crate::services::management_events::ManagementEvents>,
+    pub(crate) management_grants: crate::services::management_grants::ManagementGrants,
     pub(crate) integration: IntegrationState,
     pub(crate) usage: crate::services::usage::UsageState,
     pub(crate) diagnostics: Arc<Diagnostics>,
@@ -285,6 +286,10 @@ impl BackendState {
                 state_root.join("claude_quota_history.sqlite3"),
             ),
             management_events,
+            management_grants: crate::services::management_grants::ManagementGrants::open(
+                config_path,
+                &state_root,
+            ),
             integration: IntegrationState::new(integration, codex_home, codex_binary),
         };
         Ok((backend, listener, callbacks, local_addr))

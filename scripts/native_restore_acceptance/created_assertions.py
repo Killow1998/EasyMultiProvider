@@ -232,11 +232,8 @@ def created_assertions(
     all_emp1_roles_mapped = len(pre_restore_emp1_thread_ids) == len(pre_restore_emp1)
     assertions["emp1_thread_roles_mapped_to_ids"] = all_emp1_roles_mapped
     assertions["generated_emp1_marker_observed_before_restore"] = bool(pre_restore_emp1)
-    assertions["restore_created_exact_backups_for_emp1_histories"] = (
-        all_emp1_roles_mapped
-        and pre_restore_emp1_thread_ids.issubset(
-            set(report.get("backup_verification", {}).get("backup_threads_verified", []))
-        )
+    assertions["transaction_artifacts_retired"] = (
+        report.get("backup_verification", {}).get("transaction_artifacts_retired") is True
     )
     assertions["restore_preserved_exact_pre_restore_prefixes"] = (
         all_emp1_roles_mapped

@@ -154,6 +154,8 @@ registerUiCopy({
   "models.thinking_levels": ["思考强度 {levels}","Thinking levels {levels}"],
   "models.reported_thinking_levels": ["目录已列出思考强度 {levels}","Catalog lists thinking levels {levels}"],
   "models.thinking_supported": ["支持思考","Supports reasoning"],
+  "models.default_fast": ["默认使用 Fast","Use Fast by default"],
+  "models.default_fast_hint": ["关闭时跟随 Codex。开启后，仅在 Codex 未指定速度档位时请求 Fast，可能增加用量。","Off follows Codex. When on, EMP requests Fast only if Codex hasn’t specified a service tier. This may increase usage."],
   "models.available_reasoning_levels": ["可选思考强度","Available reasoning levels"],
   "models.choose_the_effort_when_selecting_a_model_in_codex": ["在 Codex 选择模型时切换。","Choose the effort when selecting a model in Codex."],
   "models.input_modalities": ["输入模态","Input modalities"],

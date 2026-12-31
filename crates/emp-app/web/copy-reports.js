@@ -43,6 +43,8 @@ registerUiCopy({
   "reports.bill_conversation": ["主会话","Main conversation"],
   "reports.bill_review": ["自动审查","Auto Review"],
   "reports.bill_sidechat": ["Sidechat","Sidechat"],
+  "reports.composer_predictions": ["输入框预测","Composer predictions"],
+  "reports.composer_prediction_no_api_estimate": ["订阅预测不按 API 价格估算","No API estimate for subscription prediction"],
   "reports.bill_subagent": ["子代理","Subagent"],
   "reports.bill_compaction": ["上下文压缩","Compaction"],
   "reports.bill_related": ["关联任务","Related task"],

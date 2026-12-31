@@ -61,12 +61,12 @@ pub struct QuotaHistoryStore {
 }
 
 #[derive(Debug)]
-struct SnapshotRow {
-    limit_id: String,
-    window_kind: &'static str,
-    window_minutes: Option<i64>,
-    used_percent: f64,
-    resets_at: Option<i64>,
+pub struct SnapshotRow {
+    pub limit_id: String,
+    pub window_kind: &'static str,
+    pub window_minutes: Option<i64>,
+    pub used_percent: f64,
+    pub resets_at: Option<i64>,
 }
 
 impl QuotaHistoryStore {
@@ -443,7 +443,8 @@ fn range_seconds(range_name: &str) -> Option<i64> {
     }
 }
 
-fn snapshot_rows(snapshot: &Value) -> Vec<SnapshotRow> {
+/// Interpret a cached quota sample without opening or updating the ledger.
+pub fn snapshot_rows(snapshot: &Value) -> Vec<SnapshotRow> {
     let Some(snapshot) = snapshot.as_object() else {
         return Vec::new();
     };

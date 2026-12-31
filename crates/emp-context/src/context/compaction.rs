@@ -1,5 +1,5 @@
 use super::budget::positive_integer;
-use super::estimate::{estimate, estimate_items};
+use super::estimate::{estimate, estimate_excluding, estimate_items_excluding};
 use crate::wire::{message, visible_candidate};
 use serde_json::{Map, Value};
 use summary::{SummaryBudget, map_reduce};
@@ -21,6 +21,11 @@ pub struct SummaryStats {
     pub map_ms: u64,
     pub merge_ms: u64,
     pub failed_stage: Option<&'static str>,
+}
+
+pub struct ScopedState {
+    pub matches: fn(&Value) -> bool,
+    pub keep_in_tail: bool,
 }
 
 pub fn compact_with<F>(
@@ -46,18 +51,24 @@ where
         safe_budget,
         None,
         &mut SummaryStats::default(),
-        |_| true,
+        None,
+        |_, _| true,
         summarize,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hidden state retention is independent of the history fit and summary callbacks"
+)]
 pub fn compact_with_cache<F>(
     body: &Value,
     model: &Map<String, Value>,
     safe_budget: u64,
     cache: Option<(&SummaryCache, &[&str])>,
     stats: &mut SummaryStats,
-    fits_destination: impl Fn(&Value) -> bool,
+    scoped_state: Option<ScopedState>,
+    fits_destination: impl Fn(&Value, u64) -> bool,
     mut summarize: F,
 ) -> Result<Value, &'static str>
 where
@@ -66,6 +77,10 @@ where
     if safe_budget == 0 {
         return Err("compaction_budget_invalid");
     }
+    let exclude_scoped_state = scoped_state.as_ref().map(|state| state.matches);
+    let keep_scoped_state = scoped_state
+        .filter(|state| state.keep_in_tail)
+        .map(|state| state.matches);
     let root = body.as_object().ok_or("invalid_history_projection")?;
     let mut projected = root.clone();
     let active_start = projected
@@ -90,7 +105,11 @@ where
     };
     let (candidate, active) =
         if let Some(index) = active_start.filter(|index| *index <= source.len()) {
-            let cut = units::active_turn_boundary(&source, index);
+            let cut = units::include_scoped_state_prefix(
+                &source,
+                units::active_turn_boundary(&source, index),
+                keep_scoped_state,
+            );
             let active = source.split_off(cut);
             (source, active)
         } else if !suffix.is_empty() {
@@ -103,22 +122,31 @@ where
             }
         };
     let fits_budget = |request: &Value| {
-        estimate(request, "responses").is_some_and(|tokens| tokens <= safe_budget)
+        estimate_excluding(request, "responses", exclude_scoped_state)
+            .is_some_and(|tokens| tokens <= safe_budget)
     };
     let base = final_body(&projected, "", &[], &active, &suffix);
-    let available = safe_budget
-        .saturating_sub(estimate(&base, "responses").ok_or("compaction_unit_too_large")?);
-    if available == 0 {
+    let available = safe_budget.saturating_sub(
+        estimate_excluding(&base, "responses", exclude_scoped_state)
+            .ok_or("compaction_unit_too_large")?,
+    );
+    if available == 0 || keep_scoped_state.is_some() && !fits_destination(&base, 0) {
         return Err("compaction_unit_too_large");
     }
-    let cut = units::tool_boundary(&candidate, active_start.unwrap_or(0).min(candidate.len()));
+    let cut = units::include_scoped_state_prefix(
+        &candidate,
+        units::tool_boundary(&candidate, active_start.unwrap_or(0).min(candidate.len())),
+        keep_scoped_state,
+    );
     let split = |items: &[Value]| {
-        let visible = items
+        let retained = items
             .iter()
-            .filter(|v| visible_candidate(v))
+            .filter(|item| {
+                visible_candidate(item) || keep_scoped_state.is_some_and(|keep| keep(item))
+            })
             .cloned()
             .collect::<Vec<_>>();
-        split_atomic_units(&visible, true)
+        split_atomic_units(&retained, true)
     };
     let mut units = split(&candidate[..cut]);
     let recent = split(&candidate[cut..]);
@@ -157,7 +185,7 @@ where
         stats.prefix_hit = true;
         let remaining = units.split_off(covered);
         let resumed = final_body(&projected, &summary, &remaining, &active, &suffix);
-        if fits_budget(&resumed) && fits_destination(&resumed) {
+        if fits_budget(&resumed) && fits_destination(&resumed, 0) {
             return Ok(resumed);
         }
         keep_limit = keep_limit.min(remaining.len());
@@ -167,12 +195,32 @@ where
     let mut remaining = available.saturating_sub(output_limit.unwrap_or_default());
     let mut kept = 0;
     for unit in units.iter().rev().take(keep_limit.min(units.len() - 1)) {
-        let tokens = estimate_items(unit).ok_or("compaction_unit_too_large")?;
+        let tokens = estimate_items_excluding(unit, exclude_scoped_state)
+            .ok_or("compaction_unit_too_large")?;
         if tokens > remaining {
             break;
         }
         remaining -= tokens;
         kept += 1;
+    }
+    if keep_scoped_state.is_some() && kept > 0 {
+        let fits_tail = |count| {
+            let tail = &units[units.len() - count..];
+            let request = final_body(&projected, "", tail, &active, &suffix);
+            fits_destination(&request, output_limit.unwrap_or_default())
+        };
+        if !fits_tail(kept) {
+            kept -= 1;
+            let mut fitting = 0;
+            while fitting < kept {
+                let count = fitting + (kept - fitting).div_ceil(2);
+                if fits_tail(count) {
+                    fitting = count;
+                } else {
+                    kept = count - 1;
+                }
+            }
+        }
     }
     let (mapped, retained) = units.split_at(units.len() - kept);
     let prefix = prefixes.as_ref().and_then(|(cache, keys)| {
@@ -194,7 +242,7 @@ where
         stats,
         |joined| {
             let request = final_body(&projected, joined, retained, &active, &suffix);
-            fits_budget(&request) && fits_destination(&request)
+            fits_budget(&request) && fits_destination(&request, 0)
         },
         &mut summarize,
     )?;

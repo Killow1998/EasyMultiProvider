@@ -1,5 +1,5 @@
 //! Offline doctor/restore commands; they never start a server or model request.
-use crate::services::integration::restore_native_configuration;
+use crate::services::integration::{HistoryRestore, restore_native_configuration};
 use emp_codex::configuration::runtime::{RuntimeStore, offline_snapshot};
 use emp_codex::configuration::search::SearchFeatureManager;
 use emp_codex::configuration::{IntegrationManager, IntegrationResult, IntegrationStatus};
@@ -68,6 +68,7 @@ impl Control {
                     state_dir.join("compaction.json"),
                 ),
                 &home,
+                HistoryRestore::BestEffort,
             )
             .map_err(|reason| format!("EMP native restore stopped: {reason}"))?;
             if result.ok() {

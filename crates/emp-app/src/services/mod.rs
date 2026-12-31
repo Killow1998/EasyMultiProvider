@@ -11,12 +11,14 @@ pub(crate) mod connection_admission;
 pub(crate) mod cpa_quota;
 pub(crate) mod events;
 pub(crate) mod external;
+pub(crate) mod external_management;
 pub(crate) mod failure_feedback;
 pub(crate) mod feedback;
 pub(crate) mod guide_assets;
 pub(crate) mod history;
 pub(crate) mod integration;
 pub(crate) mod management_events;
+pub(crate) mod management_grants;
 pub(crate) mod memory_routing;
 pub(crate) mod modules;
 pub(crate) mod native;
@@ -35,6 +37,7 @@ pub(crate) use crate::server::disconnect;
 pub(crate) mod error_origin;
 
 pub(crate) mod startup;
+pub(crate) mod storage;
 
 pub(crate) mod updates;
 pub(crate) mod usage;

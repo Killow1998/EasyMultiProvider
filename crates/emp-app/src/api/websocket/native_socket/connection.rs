@@ -2,7 +2,9 @@ use super::super::ObservedWebSocket;
 use super::NativeSession;
 use crate::app::ServerState;
 use crate::services::native_connections::RouteKey;
-use crate::services::observation::continuation::{ContinuationReason, NativeContinuation};
+use crate::services::observation::continuation::{
+    ContinuationReason, NativeContinuation, UpstreamClosePhase,
+};
 use emp_router::native_http::NativeWebSocketPlan;
 use emp_router::native_metadata::native_response_headers;
 use emp_transport::{AsyncClientWebSocket, MAX_RESPONSES_WEBSOCKET_BYTES, WebSocketError};
@@ -121,14 +123,17 @@ impl NativeSession {
         facts.route_matches = endpoint_matches;
         facts.identity_matches = identity_matches;
         facts.connection_reused = Some(false);
-        let (missing_reason, peer_close_code) = self
+        let (missing_reason, peer_close) = self
             .missing_connection
             .as_mut()
             .map(|(reason, code)| (*reason, code.take()))
             .unwrap_or((ContinuationReason::PriorResponseMismatch, None));
         if let Some(id) = previous {
             let reason = if self.upstream.is_none() {
-                facts.peer_close_code = peer_close_code;
+                facts.peer_close(peer_close);
+                if peer_close.is_some() {
+                    facts.upstream_close_phase = Some(UpstreamClosePhase::BeforeUpload);
+                }
                 missing_reason
             } else if endpoint_matches == Some(false) {
                 ContinuationReason::RouteMismatch

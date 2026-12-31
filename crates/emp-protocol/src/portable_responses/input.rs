@@ -4,7 +4,7 @@ use super::{
 use base64::Engine as _;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn item_type(item: &Map<String, Value>) -> String {
     match item.get("type") {
@@ -192,6 +192,7 @@ pub(super) fn portable_input(
     source: Option<&Value>,
     preserve_reasoning_state: bool,
     in_place_tools: bool,
+    retained_reasoning: &BTreeMap<usize, Value>,
 ) -> Result<(Value, Vec<String>), PortableProjectionError> {
     let source = match source {
         None | Some(Value::Null) => return Ok((Value::Null, Vec::new())),
@@ -232,11 +233,16 @@ pub(super) fn portable_input(
                 projected.push(message("user", content));
             }
             "reasoning" => {
-                if preserve_reasoning_state
+                if let Some(content) = retained_reasoning.get(&index) {
+                    projected.push(json!({"type":"reasoning", "content":content}));
+                } else if preserve_reasoning_state
                     && item
                         .get("encrypted_content")
                         .and_then(Value::as_str)
-                        .is_some_and(|value| !value.is_empty())
+                        .is_some_and(|value| {
+                            !value.is_empty()
+                                && !value.starts_with(crate::DEEPSEEK_REASONING_TOKEN_PREFIX)
+                        })
                 {
                     let mut clean = Map::from_iter([
                         ("type".to_owned(), Value::String("reasoning".to_owned())),

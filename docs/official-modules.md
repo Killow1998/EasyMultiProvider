@@ -42,7 +42,13 @@ VPS 使用独立的 `empt-server`，无需安装 EMP Core、桌面模组或 Code
 | `EMP_TEAM_ADMIN_PASSWORD` | 首次创建 VPS 管理员的登录密码 |
 | `EMP_TEAM_SPACE_PASSWORD` | 用于持久数据加密的空间密码，每次启动需要 |
 
-密码至少 12 个字符。首次初始化结束后，启动服务时只需要空间密码。VPS 维护者可在团队首页下载加密的 `.empteam` 备份。备份保留工作空间 ID、成员、订阅快照和用量账本。浏览器下载支持最多 64 MiB 的 SQLite 快照。更大的工作空间可在 VPS 上用 SQLite 的 `.backup` 命令生成一致快照。
+密码至少 12 个字符。首次初始化结束后，启动服务时只需要空间密码。VPS 维护者可在团队首页下载加密的 `.empteam` 备份。备份保留工作空间 ID、成员、订阅快照和用量账本。先在 VPS 上用 `empt-server --help` 确认是否提供 `backup` 命令。未提供此命令的旧版网页备份仅支持不超过 64 MiB 的快照。支持压缩备份的版本对不超过 64 MiB 的快照沿用 v1；更大的快照使用 v2，先压缩再加密。网页下载上限仍为 96 MiB，按加密后的响应计算。v2 需要使用支持压缩备份的新版 `empt-server` 恢复；新版也能读取 v1。
+
+网页下载超限时，可在 VPS 上使用同一空间密码直接生成加密备份，无需停服。输出文件必须是新文件。源数据库以只读方式打开，备份不包含登录会话、邀请和临时限流记录。
+
+```sh
+empt-server backup --state /var/lib/emp-team --to /path/to/EMP-team.empteam
+```
 
 在目标 VPS 上设置与原空间相同的 `EMP_TEAM_SPACE_PASSWORD`，恢复到空目录后再启动服务和 HTTPS 反向代理。
 

@@ -328,6 +328,16 @@ pub fn resolved_route_from_parts(
 }
 
 impl ResolvedRoute {
+    pub fn is_official_codex_backend(&self) -> bool {
+        self.dialect == Dialect::CodexNative
+            && normalize_endpoint(
+                self.provider
+                    .value()
+                    .get("base_url")
+                    .and_then(Value::as_str),
+            ) == DEFAULT_CODEX_BASE_URL
+    }
+
     pub fn can_try_cpa_websocket(&self) -> bool {
         let provider = self.provider.value();
         self.protocol == Protocol::Responses

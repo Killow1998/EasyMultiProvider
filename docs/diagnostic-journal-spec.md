@@ -192,6 +192,19 @@ Partial writes/frame errors and unobserved transport paths stay null.
 Prefill bytes are a subset of the sent total, not an extra amount to add.
 These metrics are not FakeAI counters or billable VPS bytes.
 
+When available, `request_bytes_by_kind` breaks the decoded upload down into
+`images`, `encrypted_content`, `tool_definitions`, `tool_inputs`, `tool_outputs`,
+`messages` and `other`. These byte counts are not additional traffic.
+`upstream_close_phase` distinguishes `before_upload`, `during_upload`,
+`awaiting_response_event` and `after_response_event`. Control messages are
+counted separately by type; `peer_close_has_reason` reports only whether a
+reason was present, not the reason text. A close phase does not establish
+why a peer closed the connection.
+
+When Codex reports a composer prediction or side chat, `call_purpose` is
+`composer_predictions` or `sidechat` and `call_purpose_source` is
+`codex_turn_metadata`. Unclassified calls retain `unknown` and `not_provided`.
+
 At request start, the existing 512-record in-memory ring can link a native full
 request to the latest prior rejection within 60 seconds, only when run-local
 thread, session and turn references, provider and model all match. Its final

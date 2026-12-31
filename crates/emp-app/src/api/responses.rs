@@ -329,7 +329,7 @@ fn execute_claude<'a>(
     usage.observe(&response_value);
     usage.finish();
     if response_value["status"] == "completed" {
-        crate::services::context::record(state, route, body, true);
+        crate::services::context::record(state, route, body, incoming, true);
     }
     save_learned_protocol(state, learned);
     if stream_requested {

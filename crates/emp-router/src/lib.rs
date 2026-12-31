@@ -4,12 +4,13 @@ use emp_protocol::anthropic_projection::{
 };
 use emp_protocol::portable_responses::{
     PortableStreamProjector, custom_tool_names as portable_custom_tool_names,
-    project_request as project_portable_request, project_response as project_portable_response,
-    validate_responses_body,
+    project_request_with_reasoning as project_portable_request,
+    project_response as project_portable_response, validate_responses_body,
 };
 use emp_protocol::tool_bridge::ExternalTools;
 use emp_protocol::{
-    ChatFrame, ChatIds, ChatStream, StreamEvent, response_from_chat, responses_to_chat,
+    ChatFrame, ChatIds, ChatStream, StreamEvent, response_from_chat,
+    responses_to_chat_with_reasoning,
 };
 use emp_transport::{
     FailureClass, HttpClient, HttpMethod, HttpResponse, SseFrame, SseJsonParser, TransportError,
@@ -18,6 +19,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
+mod deepseek;
+pub use deepseek::{DeepSeekReasoningCodec, preserves_deepseek_reasoning};
 pub mod discovery;
 pub mod failure_policy;
 pub mod model_observation;
@@ -227,6 +230,7 @@ pub struct ExternalStream {
     failure: Option<RouterError>,
     ids: ProjectionIds,
     gemini: Option<vertex::GeminiContext>,
+    deepseek_reasoning: Option<deepseek::ReasoningContext>,
 }
 
 pub struct ExternalRouter<'a> {
@@ -234,12 +238,16 @@ pub struct ExternalRouter<'a> {
     load_official_models: fn() -> emp_domain::official_models::OfficialModels,
     client: &'a HttpClient,
     gemini_signatures: Option<std::sync::Arc<dyn emp_domain::SignatureStore>>,
+    deepseek_reasoning: Option<std::sync::Arc<dyn DeepSeekReasoningCodec>>,
 }
 
 /// Order candidates using observations that match the resolved route identity.
 pub fn protocol_candidates(route: &ResolvedRoute) -> Vec<Protocol> {
     if route.protocol != Protocol::Auto {
         return vec![route.protocol];
+    }
+    if let Some(protocol) = deepseek::official_auto_protocol(route) {
+        return vec![protocol];
     }
     let provider = route.provider.value();
     if provider.contains_key("vertex") {
@@ -300,11 +308,10 @@ pub fn observed_protocol(route: &ResolvedRoute) -> Option<Protocol> {
     })
 }
 
-/// Project the exact upstream request judged by EMP's destination context guard.
 pub fn project_external_payload(route: &ResolvedRoute, body: &Value) -> Result<Value, RouterError> {
     let mut tools = external_tools(route);
     let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
-    project_prepared_external_payload(route, prepared.as_ref())
+    project_prepared_external_payload(route, prepared.as_ref(), BTreeMap::new())
 }
 
 fn external_tools(route: &ResolvedRoute) -> ExternalTools {
@@ -317,14 +324,18 @@ fn external_tools(route: &ResolvedRoute) -> ExternalTools {
 fn project_prepared_external_payload(
     route: &ResolvedRoute,
     body: &Value,
+    retained_reasoning: BTreeMap<usize, Value>,
 ) -> Result<Value, RouterError> {
     let provider = route.provider.value();
     let portable_body = body_with_supported_effort(route, body);
     let mut projected = match route.protocol {
         Protocol::Auto => Err(unresolved_protocol()),
-        Protocol::ChatCompletions => {
-            responses_to_chat(portable_body.as_ref(), &route.upstream_model).map_err(protocol_error)
-        }
+        Protocol::ChatCompletions => responses_to_chat_with_reasoning(
+            portable_body.as_ref(),
+            &route.upstream_model,
+            &deepseek::chat_reasoning(retained_reasoning),
+        )
+        .map_err(protocol_error),
         Protocol::AnthropicMessages => {
             responses_to_anthropic(portable_body.as_ref(), &route.upstream_model)
                 .map_err(anthropic_error)
@@ -336,9 +347,13 @@ fn project_prepared_external_payload(
                 .get("_emp_preserve_reasoning_state")
                 .and_then(Value::as_bool)
                 == Some(true);
-            let mut payload =
-                project_portable_request(provider, portable_body.as_ref(), preserve_state)
-                    .map_err(portable_request_error)?;
+            let mut payload = project_portable_request(
+                provider,
+                portable_body.as_ref(),
+                preserve_state,
+                &retained_reasoning,
+            )
+            .map_err(portable_request_error)?;
             payload["model"] = Value::String(route.upstream_model.clone());
             Ok(payload)
         }
@@ -419,6 +434,13 @@ fn endpoint(provider: &Map<String, Value>, protocol: Protocol) -> Result<String,
     } else {
         format!("{base}{suffix}")
     })
+}
+
+fn external_endpoint(route: &ResolvedRoute) -> Result<String, RouterError> {
+    if let Some(endpoint) = deepseek::official_endpoint(route) {
+        return Ok(endpoint);
+    }
+    endpoint(route.provider.value(), route.protocol)
 }
 
 /// Build provider authentication without forwarding the gateway caller credential.

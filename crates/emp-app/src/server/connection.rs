@@ -286,7 +286,10 @@ pub(super) async fn drive_http(
         if callback {
             RequestMethods::ExtendedFor(|_| true)
         } else {
-            RequestMethods::ExtendedFor(|target| module_runtime_target(target).is_some())
+            RequestMethods::ExtendedFor(|target| {
+                module_runtime_target(target).is_some()
+                    || super::http::external_management::service_edit_target(target)
+            })
         },
     )
     .await;

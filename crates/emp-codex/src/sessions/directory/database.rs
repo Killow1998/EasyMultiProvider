@@ -90,13 +90,14 @@ pub(super) fn read(home: &Path, scope: &mut SessionScope) {
                                 .unwrap_or("");
                             let mut kind = source_kind(origin.as_deref().unwrap_or(""), &source);
                             if kind == "conversation"
-                                && scope.0.get(&id).is_some_and(|node| node.kind == "sidechat")
-                            {
-                                kind = "sidechat";
-                            } else if kind == "conversation"
-                                && source.is_null()
-                                && origin.as_deref().is_none_or(str::is_empty)
-                                && scope.0.get(&id).is_some_and(|node| !node.kind.is_empty())
+                                && scope.0.get(&id).is_some_and(|node| {
+                                    matches!(
+                                        node.kind.as_str(),
+                                        "sidechat" | "composer_predictions"
+                                    ) || (source.is_null()
+                                        && origin.as_deref().is_none_or(str::is_empty)
+                                        && !node.kind.is_empty())
+                                })
                             {
                                 kind = "";
                             }
@@ -141,6 +142,7 @@ fn source_kind(origin: &str, source: &Value) -> &'static str {
         "user" => return "conversation",
         "guardian_review" | "review" => return "review",
         "sidechat" | "side_chat" => return "sidechat",
+        "composer_predictions" => return "composer_predictions",
         "compact" | "compaction" => return "compaction",
         _ => {}
     }

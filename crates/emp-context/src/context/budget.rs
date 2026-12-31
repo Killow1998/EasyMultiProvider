@@ -29,7 +29,7 @@ pub fn assess(
     protocol: &str,
     payload: &Value,
 ) -> ContextAssessment {
-    let input_estimate = estimate::estimate(payload, protocol);
+    let input_estimate = estimate::estimate_wire(payload, protocol);
     assess_with_input_estimate(provider, model, protocol, payload, input_estimate)
 }
 

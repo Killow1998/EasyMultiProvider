@@ -50,7 +50,7 @@ conversion through Restore Native and normal Quit, including deferred writers.
 
 This harness resumes the same thread IDs against a fake native endpoint and
 checks the actual tool pair, summary, opaque reasoning, fork cutoffs, exact
-native settings, byte-exact backups, retained original prefixes and an unchanged
+native settings, retired transaction backups, byte-exact original prefixes and an unchanged
 second restore. A configuration no-op is accepted only after the saved native
 configuration is verified.
 

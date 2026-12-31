@@ -511,7 +511,17 @@ pub(crate) fn route_record(event: &Value, journal: &Journal) -> Value {
         "identity_source".into(),
         json!(if claims { "client_claim" } else { "unknown" }),
     );
-    record.insert("call_purpose".into(), json!("unknown"));
-    record.insert("call_purpose_source".into(), json!("not_provided"));
+    let purpose = select(
+        fallback(event, "session_kind", "call_purpose"),
+        &["composer_predictions", "sidechat"],
+        "unknown",
+    );
+    let purpose_source = if purpose == "unknown" {
+        "not_provided"
+    } else {
+        "codex_turn_metadata"
+    };
+    record.insert("call_purpose".into(), json!(purpose));
+    record.insert("call_purpose_source".into(), json!(purpose_source));
     Value::Object(record)
 }

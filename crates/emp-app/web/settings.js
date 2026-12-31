@@ -1,4 +1,4 @@
-function createSettings({draftFor, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, presentationOptions = () => '', collaborationHelp = () => '', feedbackSettings = () => ''}) {
+function createSettings({draftFor, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, openManagementGrants, openStorage, presentationOptions = () => '', collaborationHelp = () => '', feedbackSettings = () => ''}) {
   async function openDecisionConnection(back, current = () => true, signal) {
     if (modules?.configurable('gateway') !== false) return modules.openOptions('gateway', back);
     const data = await api('/api/decisions/connection', {signal});
@@ -17,13 +17,15 @@ function createSettings({draftFor, openModal, api, notice, modules = null, $, es
     const categories = [
       ['general', 'models.settings_general', 'models.settings_general_help'],
       ['external', 'models.settings_external', 'models.settings_external_help'],
-      ['native', 'models.settings_native', 'models.settings_native_help']
+      ['native', 'models.settings_native', 'models.settings_native_help'],
+      ...(!window.EMP_PREVIEW ? [['storage', 'storage.title', 'storage.description']] : [])
     ];
     if (!section) {
       openModal(t('settings_menu'), `<div class="choice-grid settings-choices">${categories.map(([id, title, description]) => `<button type="button" class="choice" data-settings-category="${id}"><strong>${tr(title)}</strong><small>${tr(description)}</small></button>`).join('')}</div>`, '', null, null, {reopen:openSettings});
       $('modal_body').querySelectorAll('[data-settings-category]').forEach(button => button.onclick = () => openSettings(button.dataset.settingsCategory));
       return;
     }
+    if (section === 'storage') return openStorage(openSettings);
     const reopen = () => openSettings(section);
     const state = (settingsDraft = draftFor(reopen)).snapshot;
     const toggle = (id, enabled, label, description) => `<div class="setting-row"><div class="setting-title collaboration-title"><span id="setting-${id}-label">${esc(tr(label))}</span>${help(tr(description))}</div><button type="button" class="setting-switch" role="switch" aria-checked="${enabled}" aria-labelledby="setting-${id}-label" data-ui-action="setting-toggle" data-id="${id}"></button></div>`;
@@ -36,10 +38,11 @@ function createSettings({draftFor, openModal, api, notice, modules = null, $, es
     const routing = `<div class="setting-row"><div class="setting-title">${tr("models.routing_settings")}</div><button type="button" class="secondary" data-icon="chevron-right" data-ui-action="routing-settings" aria-label="${tr("models.open_routing_settings")}"></button></div>`;
     const ultra = `<div class="setting-row"><div class="setting-title">${tr('models.ultra_actual_effort')}</div><button type="button" class="secondary" data-icon="chevron-right" data-ui-action="ultra-settings" aria-label="${tr('models.ultra_actual_effort')}"></button></div>`;
     const gateway = modules?.configurable('gateway') === false ? '' : `<div class="setting-row"><div class="setting-title">${tr('core.gateway_connection')}</div><button type="button" class="secondary" data-icon="chevron-right" data-gateway-open aria-label="${tr('core.gateway_connection')}"></button></div>`;
+    const grants = window.EMP_PREVIEW ? '' : `<div class="setting-row"><div class="setting-title">${tr('grants.title')}</div><button type="button" class="secondary" data-icon="chevron-right" data-grants-open aria-label="${tr('grants.title')}"></button></div>`;
     const decision = modules?.configurable('decision') === false ? '' : `<div class="setting-row"><div><div class="setting-title">${tr('core.decision_models')}</div><p class="setting-help">${esc(state.providers.find(provider => provider.id === state.decision_provider)?.decision_api?.model || tr('core.decision_unconfigured'))}</p></div><button type="button" class="secondary" data-icon="chevron-right" data-decision-open aria-label="${tr('core.decision_models')}"></button></div>`;
     const quit = window.EMP_PREVIEW ? '' : `<div class="setting-row"><div class="setting-title">${t('quit_emp')}</div><button type="button" class="secondary" data-icon="chevron-right" data-quit-open aria-label="${t('quit_emp')}"></button></div>`;
     const rows = {
-      general:presentation + feedbackSettings() + `<div class="setting-row"><div class="setting-title">${tr('icons.title')}</div><button type="button" class="secondary" data-icon="chevron-right" data-app-icon-open aria-label="${tr('icons.title')}"></button></div>` + toggle('auto_enable_on_start', state.auto_enable_on_start !== false, 'models.start_emp_automatically', 'models.enable_emp_when_the_app_opens') + gateway + quit,
+      general:presentation + feedbackSettings() + `<div class="setting-row"><div class="setting-title">${tr('icons.title')}</div><button type="button" class="secondary" data-icon="chevron-right" data-app-icon-open aria-label="${tr('icons.title')}"></button></div>` + toggle('auto_enable_on_start', state.auto_enable_on_start !== false, 'models.start_emp_automatically', 'models.enable_emp_when_the_app_opens') + grants + gateway + quit,
       external:collaboration + toggle('subscription_search', state.subscription_search?.enabled !== false, 'models.codex_web_search_for_external_models', 'models.use_a_codex_subscription_for_external_model_web_searches') + decision,
       native:background + ultra + routing
     };
@@ -47,6 +50,8 @@ function createSettings({draftFor, openModal, api, notice, modules = null, $, es
     const decisionButton = $('modal_body').querySelector('[data-decision-open]');
     const iconButton = $('modal_body').querySelector('[data-app-icon-open]');
     if (iconButton) iconButton.onclick = () => openAppIcon(reopen);
+    const grantsButton = $('modal_body').querySelector('[data-grants-open]');
+    if (grantsButton) grantsButton.onclick = () => openManagementGrants(reopen);
     if (decisionButton) decisionButton.onclick = () => modules.openOptions('decision', reopen).catch(error => notice(error.message, true));
     const gatewayButton = $('modal_body').querySelector('[data-gateway-open]');
     const quitButton = $('modal_body').querySelector('[data-quit-open]');

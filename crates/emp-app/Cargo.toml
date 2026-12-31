@@ -13,6 +13,9 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[build-dependencies]
+flate2 = "1.1"
+
 [dependencies]
 age = { version = "0.11", default-features = false }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
@@ -29,6 +32,7 @@ emp-state = { path = "../emp-state" }
 emp-storage = { path = "../emp-storage" }
 emp-transport = { path = "../emp-transport" }
 emp-updater = { path = "../emp-updater" }
+flate2 = "1.1"
 getrandom = "0.2.17"
 futures-util = { version = "0.3", default-features = false }
 hmac = "0.12.1"
@@ -72,7 +76,6 @@ emp-mod-aggregate-api3 = { path = "../emp-mod-aggregate-api3" }
 emp-mod-decision-api3 = { path = "../emp-mod-decision-api3" }
 emp-mod-gateway-api3 = { path = "../emp-mod-gateway-api3" }
 emp-mod-team-api3 = { path = "../emp-mod-team-api3" }
-flate2 = "1.1"
 rcgen = "0.14.10"
 ring = "=0.17.14"
 rustls = "0.23"

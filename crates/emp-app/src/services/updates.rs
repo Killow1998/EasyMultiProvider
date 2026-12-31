@@ -44,7 +44,7 @@ impl UpdateState {
         config: &Path,
         version: &str,
         address: std::net::SocketAddr,
-        open_browser: bool,
+        launch: crate::lifecycle::Launch,
         installation_rolled_back: bool,
         startup_pending: bool,
         handoff: impl Fn() -> UpdateResult<()> + Send + Sync + 'static,
@@ -84,7 +84,9 @@ impl UpdateState {
             "--port".to_owned(),
             address.port().to_string(),
         ];
-        if open_browser {
+        if launch.shared() {
+            restart_args.push("--shared".to_owned());
+        } else if launch.desktop() {
             restart_args.push("--open-browser".to_owned());
         }
         let executable = std::env::current_exe().unwrap_or_default();

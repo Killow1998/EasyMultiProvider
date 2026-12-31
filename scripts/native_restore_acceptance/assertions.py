@@ -166,9 +166,7 @@ def build_assertions(report: dict[str, Any], ids: dict[str, str]) -> dict[str, b
 
     thread_ids = set(ids.values())
     verification = report.get("backup_verification", {})
-    assertions["all_three_history_backups_verified"] = (
-        set(verification.get("backup_threads_verified", [])) == thread_ids
-    )
+    assertions["transaction_artifacts_retired"] = verification.get("transaction_artifacts_retired") is True
     assertions["all_three_original_jsonl_prefixes_verified"] = (
         set(verification.get("target_prefix_threads_verified", [])) == thread_ids
     )

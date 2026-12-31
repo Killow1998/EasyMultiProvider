@@ -276,7 +276,7 @@ impl UsageLedger {
             &connection,
             "SELECT facts FROM call_records WHERE session_id=? AND operation='responses'
              AND state='completed' AND COALESCE(json_extract(facts,'$.session_kind'),'')
-             NOT IN ('review','memory','memory_extraction','memory_consolidation')
+             NOT IN ('review','memory','memory_extraction','memory_consolidation','composer_predictions')
              AND (?2 IS NULL OR COALESCE(json_extract(facts,'$.caller_id'),'local')=?2)
              AND (?3 IS NULL OR json_extract(facts,'$.turn_id')=?3)
              ORDER BY finished_at DESC,request_id DESC LIMIT 1",

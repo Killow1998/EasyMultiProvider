@@ -132,6 +132,14 @@ fn records_usage(event: &Value) -> bool {
         && event["recovery_mode"] != "native_http_fallback"
 }
 
+fn prediction_failure_without_usage(event: &Value) -> bool {
+    event["session_kind"] == "composer_predictions"
+        && event["success"] == false
+        && TOKEN_FIELDS
+            .iter()
+            .all(|field| token_count(event.get(field)).is_none())
+}
+
 impl UsageLedger {
     pub fn new(path: PathBuf, prices: Arc<PriceCatalog>) -> Self {
         Self {
@@ -266,11 +274,15 @@ impl UsageLedger {
         started: f64,
         finished: f64,
     ) -> Result<()> {
-        let billable = records_usage(event);
+        let diagnostic_only = prediction_failure_without_usage(event);
+        let billable = records_usage(event) && !diagnostic_only;
         let result = (|| -> Result<()> {
             let request_id = calls::request_id(event, started, finished)?;
-            let usage = self.prepare_usage(event);
-            let usage = if billable { Some(usage?) } else { usage.ok() };
+            let usage = match (billable, diagnostic_only) {
+                (true, _) => Some(self.prepare_usage(event)?),
+                (_, false) => self.prepare_usage(event).ok(),
+                (_, true) => None,
+            };
             self.write(|connection| {
                 let transaction = connection.transaction()?;
                 if let Some(usage) = usage.as_ref().filter(|_| billable) {

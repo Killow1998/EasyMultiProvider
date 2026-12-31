@@ -83,7 +83,7 @@ fn guardian_keeps_classifier_and_reviewer_on_the_originating_cpa_turn() {
         200,
         "application/json",
         None,
-        9,
+        10,
         vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
     );
     let (_directory, server, config) =
@@ -105,23 +105,30 @@ fn guardian_keeps_classifier_and_reviewer_on_the_originating_cpa_turn() {
             "base_url":upstream.base_url(),"protocol":"responses","auth_mode":"api_key",
             "api_key":"cpa-secret","enabled":true}]);
         config["models"] = json!([{"id":"pool/chat","provider":"pool",
-            "upstream_id":"gpt-6.3-astra","enabled":true}]);
+            "upstream_id":"gpt-6.3-astra","enabled":true,
+            "codex_priority":true,"codex_default_fast":true}]);
     }
     let send = |body: Value| {
         post(
             &server,
             "/v1/responses",
             body.to_string().as_bytes(),
-            &[&session_header(&server)],
+            &[&session_header(&server), "originator: codex_cli_rs"],
         )
     };
+    let flex =
+        send(json!({"model":"pool/chat","input":"flex","stream":false,"service_tier":"flex"}));
+    assert!(flex.starts_with("HTTP/1.1 200"), "{flex}");
+    assert_eq!(upstream.observed().2["service_tier"], "flex");
     let parent = send(json!({"model":"pool/chat","input":"parent","stream":false,
         "client_metadata":{"x-codex-turn-metadata":json!({
             "thread_id":"source","turn_id":"current"
         }).to_string()}
     }));
     assert!(parent.starts_with("HTTP/1.1 200"), "{parent}");
-    assert_eq!(upstream.observed().2["model"], "gpt-6.3-astra");
+    let (_, _, parent_body) = upstream.observed();
+    assert_eq!(parent_body["model"], "gpt-6.3-astra");
+    assert_eq!(parent_body["service_tier"], "priority");
     let classify = |source: Option<&str>, turn: &str| {
         json!({"model":"gpt-5.6-luna","input":"classify","stream":false,
             "client_metadata":{"x-openai-subagent":"guardian","x-codex-turn-metadata":json!({
@@ -136,6 +143,7 @@ fn guardian_keeps_classifier_and_reviewer_on_the_originating_cpa_turn() {
     let (_, headers, body) = upstream.observed();
     assert_eq!(headers["authorization"], "Bearer cpa-secret");
     assert_eq!(body["model"], "gpt-5.6-luna");
+    assert!(body.get("service_tier").is_none());
     for (header, metadata) in [
         ("x-codex-guardian: reviewer", json!({})),
         (

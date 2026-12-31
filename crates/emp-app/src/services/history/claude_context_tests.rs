@@ -1,4 +1,5 @@
 use super::*;
+use emp_router::project_external_payload;
 use serde_json::json;
 
 fn route(context_window: u64) -> ResolvedRoute {
@@ -48,8 +49,13 @@ fn oversized_claude_history_can_reach_compaction_before_cli_input_validation() {
         (emp_context::ACTIVE_INPUT_START):active_start,
         "tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]
     });
-    let assessment = assess_destination_context(&candidate, &body, WindowBudget::default())
-        .unwrap_or_else(|_| panic!("oversized history must be assessed before it is sent to CLI"));
+    let assessment = assess_destination_context(
+        &candidate,
+        &body,
+        WindowBudget::default(),
+        project_external_payload,
+    )
+    .unwrap_or_else(|_| panic!("oversized history must be assessed before it is sent to CLI"));
     assert!(assessment.blocked());
     assert!(assessment.input_estimate.unwrap() > assessment.safe_input_limit.unwrap());
     assert_eq!(assessment.output_reserve, Some(4096));
@@ -69,9 +75,13 @@ fn oversized_claude_history_can_reach_compaction_before_cli_input_validation() {
     )
     .unwrap();
     assert!((1..=16).contains(&summaries));
-    let final_assessment =
-        assess_destination_context(&candidate, &compacted, WindowBudget::default())
-            .unwrap_or_else(|_| panic!("compacted history fits the CLI adapter budget"));
+    let final_assessment = assess_destination_context(
+        &candidate,
+        &compacted,
+        WindowBudget::default(),
+        project_external_payload,
+    )
+    .unwrap_or_else(|_| panic!("compacted history fits the CLI adapter budget"));
     assert!(!final_assessment.blocked());
     let final_input = compacted["input"].as_array().unwrap();
     assert_eq!(&final_input[final_input.len() - active.len()..], &active);
@@ -97,8 +107,13 @@ fn oversized_active_input_and_fixed_instructions_are_not_silently_discarded() {
         } else {
             json!({"input":[{"role":"user","content":large}]})
         };
-        let assessment = assess_destination_context(&candidate, &body, WindowBudget::default())
-            .unwrap_or_else(|_| panic!("bounded estimate must reach history assessment"));
+        let assessment = assess_destination_context(
+            &candidate,
+            &body,
+            WindowBudget::default(),
+            project_external_payload,
+        )
+        .unwrap_or_else(|_| panic!("bounded estimate must reach history assessment"));
         assert!(assessment.blocked());
         let result = emp_context::context::compact_with(
             &body,
@@ -116,7 +131,12 @@ fn invalid_claude_media_is_not_reclassified_as_an_unavailable_size_estimate() {
         {"type":"input_audio","input_audio":{"data":"AAAA"}}
     ]}]});
     assert!(matches!(
-        assess_destination_context(&route(1_000_000), &body, WindowBudget::default()),
+        assess_destination_context(
+            &route(1_000_000),
+            &body,
+            WindowBudget::default(),
+            project_external_payload
+        ),
         Err(DestinationPrepareError::ClaudeCli(
             crate::services::claude_cli::ClaudeCliError::Failure("unsupported_input_modality")
         ))

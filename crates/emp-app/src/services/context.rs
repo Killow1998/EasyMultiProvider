@@ -2,12 +2,19 @@
 use crate::app::ServerState;
 use emp_domain::ResolvedRoute;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
-pub(crate) fn record(state: &ServerState, route: &ResolvedRoute, body: &Value, success: bool) {
+pub(crate) fn record(
+    state: &ServerState,
+    route: &ResolvedRoute,
+    body: &Value,
+    incoming: &BTreeMap<String, String>,
+    success: bool,
+) {
     let payload = if crate::services::claude_cli::selected(route) {
         crate::services::claude_cli::context_estimation_payload(body).ok()
     } else {
-        emp_router::project_external_payload(route, body).ok()
+        super::external::project_context_payload(state, route, body, incoming).ok()
     };
     let Some(payload) = payload else {
         return;
@@ -89,10 +96,11 @@ pub(crate) fn record_event(
     state: &ServerState,
     route: &ResolvedRoute,
     body: &Value,
+    incoming: &BTreeMap<String, String>,
     event: &Value,
 ) {
     if let Some(success) = outcome(event) {
-        record(state, route, body, success);
+        record(state, route, body, incoming, success);
     }
 }
 

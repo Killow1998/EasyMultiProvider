@@ -22,6 +22,7 @@ def check_conversation_ownership(base, state, home, headers, query, main):
         incoming = {**headers, 'thread-id': thread}
         if sidechat:
             metadata['forked_from_thread_id'] = parent
+            metadata['thread_source'] = 'sidechat'
         elif parent:
             incoming['x-codex-parent-thread-id'] = parent
         incoming['x-codex-turn-metadata'] = json.dumps(metadata)

@@ -65,6 +65,7 @@ function createFeedback({api, $, esc, openModal, closeModal, notifications, getL
   const operations = () => labels({
     quota_read:['刷新额度','Refresh quota'],quota_reset:['重置额度','Reset quota'],quit:['退出 EMP','Quit EMP'],
     responses:['模型调用','Model call'],compaction:['压缩历史','Compact history'],chat_completions:['模型调用','Chat completion'],
+    composer_predictions:['输入框预测','Composer predictions'],sidechat:['侧聊','Side Chat'],
     messages:['模型调用','Messages'],images:['图像请求','Image request'],integration_enable:['接入 Codex','Connect Codex'],
     integration_restore:['恢复原生','Restore Codex'],integration_reload:['检查 Codex','Check Codex'],integration_verify:['验证 Codex 接入','Verify Codex integration'],
     catalog_refresh:['刷新模型列表','Refresh model catalog'],subscription_catalog_refresh:['刷新订阅模型','Refresh subscription models'],
@@ -148,8 +149,13 @@ function createFeedback({api, $, esc, openModal, closeModal, notifications, getL
     channel?.postMessage('changed');
   }
 
-  function toggleHtml() {
-    return `<div class="setting-row feedback-setting"><div><div class="setting-title">${esc(word('participate'))}</div><p class="setting-help">${esc(word('closeInfo'))}</p></div><button type="button" class="setting-switch" role="switch" data-feedback-toggle aria-label="${esc(word('participate'))}" aria-checked="${Boolean(state.enabled)}"></button></div>`;
+  function toggleHtml(help) {
+    const title = esc(word('participate'));
+    const info = word('closeInfo');
+    const label = help
+      ? `<div class="setting-title collaboration-title"><span>${title}</span>${help(info)}</div>`
+      : `<div><div class="setting-title">${title}</div><p class="setting-help">${esc(info)}</p></div>`;
+    return `<div class="setting-row feedback-setting">${label}<button type="button" class="setting-switch" role="switch" data-feedback-toggle aria-label="${title}" aria-checked="${Boolean(state.enabled)}"></button></div>`;
   }
 
   function disclaimer() {

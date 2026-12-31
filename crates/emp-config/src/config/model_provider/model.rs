@@ -128,6 +128,9 @@ pub fn normalize_model(raw: &Value) -> ConfigResult<Value> {
     if let Some(priority) = raw.get("codex_priority").and_then(Value::as_bool) {
         model["codex_priority"] = priority.into();
     }
+    if raw.get("codex_default_fast") == Some(&Value::Bool(true)) {
+        model["codex_default_fast"] = true.into();
+    }
     if let Some(maximum) = raw
         .get("codex_max_context_window")
         .and_then(Value::as_i64)

@@ -353,16 +353,28 @@ pub(super) fn pending_manifests(
     home: &Path,
     repair_root: &Path,
 ) -> Result<Vec<(PathBuf, RepairManifest)>, HistoryRepairError> {
+    manifests(home, repair_root, |status| {
+        matches!(status, "preparing" | "prepared")
+    })
+}
+
+pub(super) fn manifests(
+    home: &Path,
+    repair_root: &Path,
+    include: impl Fn(&str) -> bool,
+) -> Result<Vec<(PathBuf, RepairManifest)>, HistoryRepairError> {
     let mut pending = Vec::new();
     for entry in fs::read_dir(repair_root)
         .map_err(|_| HistoryRepairError::new("repair_directory_unavailable"))?
     {
         let entry = entry.map_err(|_| HistoryRepairError::new("repair_directory_unavailable"))?;
-        let metadata = entry
-            .file_type()
+        let metadata = fs::symlink_metadata(entry.path())
             .map_err(|_| HistoryRepairError::new("repair_directory_unavailable"))?;
-        if metadata.is_symlink() || !metadata.is_dir() {
+        if emp_files::filesystem::metadata_is_link_or_reparse(&metadata) {
             return Err(HistoryRepairError::new("repair_manifest_unsafe"));
+        }
+        if !metadata.is_dir() {
+            continue;
         }
         let manifest_path = entry.path().join("manifest.json");
         let metadata = match fs::symlink_metadata(&manifest_path) {
@@ -370,7 +382,7 @@ pub(super) fn pending_manifests(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(HistoryRepairError::new("manifest_unavailable")),
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        if emp_files::filesystem::metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
             return Err(HistoryRepairError::new("repair_manifest_unsafe"));
         }
         let canonical = manifest_path
@@ -391,7 +403,7 @@ pub(super) fn pending_manifests(
         {
             return Err(HistoryRepairError::new("repair_manifest_invalid"));
         }
-        if matches!(manifest.status.as_str(), "preparing" | "prepared") {
+        if include(&manifest.status) {
             pending.push((manifest_path, manifest));
         }
     }
@@ -403,7 +415,6 @@ pub(super) fn recover_pending(
     repair_root: &Path,
     pending: Vec<(PathBuf, RepairManifest)>,
 ) -> Result<(), HistoryRepairError> {
-    let roots = session_roots(home)?;
     for (manifest_path, manifest) in pending {
         if manifest_path
             .parent()
@@ -415,38 +426,7 @@ pub(super) fn recover_pending(
             recover_preparing(home, &manifest_path, manifest)?;
             continue;
         }
-        for entry in &manifest.entries {
-            let target = resolve_manifest_rollout(home, &entry.target, &roots)?;
-            let backup = resolve_home_file(home, &entry.backup)?;
-            let (backup_bytes, backup_hash) = file_fingerprint(&backup)
-                .map_err(|_| HistoryRepairError::new("repair_backup_missing"))?;
-            if backup_bytes != entry.before_bytes || backup_hash != entry.before_sha256 {
-                return Err(HistoryRepairError::new("repair_backup_invalid"));
-            }
-            let (current_bytes, current_hash) = file_fingerprint(&target)
-                .map_err(|_| HistoryRepairError::new("rollout_unavailable"))?;
-            if current_hash == entry.after_sha256 {
-                continue;
-            }
-            if current_bytes != entry.before_bytes || current_hash != entry.before_sha256 {
-                return Err(HistoryRepairError::new("repair_stale_snapshot"));
-            }
-            let stage = resolve_home_file(home, &entry.stage)?;
-            let (staged_bytes, staged_hash) = file_fingerprint(&stage)
-                .map_err(|_| HistoryRepairError::new("repair_stage_missing"))?;
-            if staged_bytes != entry.after_bytes || staged_hash != entry.after_sha256 {
-                return Err(HistoryRepairError::new("repair_stage_invalid"));
-            }
-            replace_atomically(&stage, &target)?;
-            sync_directory(
-                target
-                    .parent()
-                    .ok_or_else(|| HistoryRepairError::new("rollout_path_unsafe"))?,
-            )?;
-        }
-        let mut committed = manifest;
-        committed.status = "committed".to_owned();
-        write_manifest(&manifest_path, &committed)?;
+        apply_manifest(home, &manifest_path, manifest)?;
     }
     Ok(())
 }
@@ -608,7 +588,7 @@ fn preparing_artifact_path(
         }
         Err(_) => return Err(HistoryRepairError::new(unavailable_reason)),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if emp_files::filesystem::metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
         return Err(HistoryRepairError::new(unsafe_reason));
     }
     let canonical = path
@@ -636,7 +616,7 @@ fn apply_manifest(
         }
         let current = file_fingerprint(&target)
             .map_err(|_| HistoryRepairError::new("rollout_unavailable"))?;
-        if current.1 == entry.after_sha256 {
+        if current.0 == entry.after_bytes && current.1 == entry.after_sha256 {
             continue;
         }
         if current.0 != entry.before_bytes || current.1 != entry.before_sha256 {
@@ -656,7 +636,15 @@ fn apply_manifest(
         )?;
     }
     manifest.status = "committed".to_owned();
-    write_manifest(manifest_path, &manifest)
+    write_manifest(manifest_path, &manifest)?;
+    super::cleanup::retire(
+        home,
+        manifest_path,
+        &manifest,
+        None,
+        &mut Default::default(),
+    );
+    Ok(())
 }
 
 fn resolve_manifest_rollout(

@@ -11,6 +11,7 @@ mod proxy {
 }
 mod server;
 mod services;
+mod skill;
 mod startup_recovery;
 mod tray;
 mod util;

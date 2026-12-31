@@ -741,27 +741,16 @@ fn repairs_zstd_parent_and_depth_two_paginated_descendants_without_losing_histor
         grandchild_history.len()
     );
     assert_retained_tail(&grandchild_records, grandchild_checkpoint);
-    let repair_root = fixture.home.join(REPAIR_DIRECTORY);
-    let manifest_path = fs::read_dir(&repair_root)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("manifest.json");
-    let manifest: RepairManifest =
-        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    assert_eq!(manifest.status, "committed");
-    let parent_entry = manifest
-        .entries
-        .iter()
-        .find(|entry| entry.thread_id == PARENT_ID)
-        .unwrap();
-    assert_eq!(
-        fs::read(fixture.home.join(&parent_entry.backup)).unwrap(),
+    assert!(
+        fs::read_dir(fixture.home.join(REPAIR_DIRECTORY))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert_ne!(
+        fs::read(&fixture.parent_path).unwrap(),
         original_parent_file
     );
-
     let parent_after_first = fs::read(&fixture.parent_path).unwrap();
     let child_after_first = fs::read(child_path).unwrap();
     let grandchild_after_first = fs::read(&grandchild_path).unwrap();
@@ -1135,9 +1124,8 @@ fn prepared_recovery_accepts_already_published_target_without_missing_stage() {
         vec![(manifest_path.clone(), manifest)],
     )
     .unwrap();
-    let committed: RepairManifest =
-        serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
-    assert_eq!(committed.status, "committed");
+    assert!(!manifest_path.exists());
+    assert!(!transaction_dir.exists());
     assert_eq!(fs::read(&target_path).unwrap(), after);
 }
 
@@ -1311,18 +1299,13 @@ fn streams_and_resumes_rollout_larger_than_128_mib() {
     assert_eq!(report.threads_repaired, 1);
     assert_eq!(report.checkpoints_converted, 1);
     assert_portable_summary(&fixture.parent_path);
-    let repair_root = fixture.home.join(REPAIR_DIRECTORY);
-    let manifest_path = fs::read_dir(&repair_root)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("manifest.json");
-    let manifest: RepairManifest =
-        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    let backup = fixture.home.join(&manifest.entries[0].backup);
-    assert_eq!(file_fingerprint(&backup).unwrap(), original);
+    assert!(
+        fs::read_dir(fixture.home.join(REPAIR_DIRECTORY))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert_ne!(file_fingerprint(&fixture.parent_path).unwrap(), original);
     drop(lock);
 }
 

@@ -2,6 +2,7 @@ use super::input::portable_input;
 use super::tools::{portable_tools, raw_tools};
 use super::{PortableProjectionError, error};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use url::Url;
 
 pub const PORTABLE_TOP_LEVEL: &[&str] = &[
@@ -50,6 +51,15 @@ pub fn project_request(
     body: &Value,
     preserve_reasoning_state: bool,
 ) -> Result<Value, PortableProjectionError> {
+    project_request_with_reasoning(provider, body, preserve_reasoning_state, &BTreeMap::new())
+}
+
+pub fn project_request_with_reasoning(
+    provider: &Map<String, Value>,
+    body: &Value,
+    preserve_reasoning_state: bool,
+    retained_reasoning: &BTreeMap<usize, Value>,
+) -> Result<Value, PortableProjectionError> {
     let body = body
         .as_object()
         .ok_or_else(|| error(0, "input", "invalid_input"))?;
@@ -74,8 +84,12 @@ pub fn project_request(
             }
         }
     }
-    let (input, hoisted) =
-        portable_input(body.get("input"), preserve_reasoning_state, in_place_tools)?;
+    let (input, hoisted) = portable_input(
+        body.get("input"),
+        preserve_reasoning_state,
+        in_place_tools,
+        retained_reasoning,
+    )?;
     projected.insert("input".to_owned(), input);
     let mut instructions = Vec::new();
     match projected.get("instructions") {

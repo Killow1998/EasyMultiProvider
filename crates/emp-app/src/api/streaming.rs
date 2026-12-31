@@ -259,7 +259,7 @@ pub(super) fn serve_external_stream<'a>(
                 .cpa
                 .observe_error(&candidate, body, incoming, event);
             usage.observe(event);
-            context::record_event(state, &candidate, body, event);
+            context::record_event(state, &candidate, body, incoming, event);
         },
     );
     if learned.is_some() {

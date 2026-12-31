@@ -87,26 +87,32 @@ pub fn web_session_path(config_path: &Path) -> Result<PathBuf, WebSessionError> 
     Ok(parent.join("state").join("web-session.json"))
 }
 
-/// Reuse a valid 30-day session or atomically replace expired or invalid data.
-/// Other filesystem read failures remain visible to the caller.
-pub fn load_or_create_web_session(path: &Path, now: f64) -> Result<WebSession, WebSessionError> {
+pub fn load_web_session(path: &Path, now: f64) -> Result<Option<WebSession>, WebSessionError> {
     if !now.is_finite() {
         return Err(WebSessionError::ClockInvalid);
     }
-
     match fs::read(path) {
         Ok(raw) => {
             if let Ok(saved) = serde_json::from_slice::<StoredWebSession>(&raw)
                 && valid_saved_session(&saved, now)
             {
-                return Ok(WebSession {
+                return Ok(Some(WebSession {
                     token: saved.token,
                     expires_at: saved.expires_at,
-                });
+                }));
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(WebSessionError::StateUnavailable),
+    }
+    Ok(None)
+}
+
+/// Reuse a valid 30-day session or atomically replace expired or invalid data.
+/// Other filesystem read failures remain visible to the caller.
+pub fn load_or_create_web_session(path: &Path, now: f64) -> Result<WebSession, WebSessionError> {
+    if let Some(session) = load_web_session(path, now)? {
+        return Ok(session);
     }
 
     let mut random = [0_u8; WEB_SESSION_TOKEN_BYTES];

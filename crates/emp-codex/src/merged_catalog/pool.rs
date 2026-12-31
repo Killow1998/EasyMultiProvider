@@ -42,6 +42,14 @@ fn efforts(model: &Value) -> Value {
     json!(levels)
 }
 
+pub fn supports_fast(declared: Option<&Value>, reference: Option<&Value>) -> bool {
+    declared.and_then(Value::as_bool).unwrap_or_else(|| {
+        array(reference.and_then(|model| model.get("service_tiers")))
+            .iter()
+            .any(|tier| tier["id"] == "priority")
+    })
+}
+
 pub(crate) fn options(model: &Value) -> Value {
     json!({
         "context_window": model.get("context_window"),
@@ -49,7 +57,7 @@ pub(crate) fn options(model: &Value) -> Value {
         "effective_context_window_percent": model.get("effective_context_window_percent"),
         "auto_compact_token_limit": model.get("auto_compact_token_limit"),
         "reasoning_levels": efforts(model),
-        "fast": array(model.get("service_tiers")).iter().any(|tier| tier["id"] == "priority")
+        "fast": supports_fast(None, Some(model))
     })
 }
 
@@ -171,11 +179,10 @@ pub(super) fn apply(entry: &mut Value, model: &Value, reference: &Value) {
 }
 
 pub(super) fn apply_service_tiers(entry: &mut Value, model: &Value, reference: Option<&Value>) {
+    let fast = supports_fast(model.get("codex_priority"), reference);
     let reference = reference.unwrap_or(&Value::Null);
     let mut tiers = array(reference.get("service_tiers")).to_vec();
-    let priority = tiers.iter().any(|tier| tier["id"] == "priority");
-    let fast = model["codex_priority"].as_bool().unwrap_or(priority);
-    if fast && !priority {
+    if fast && !tiers.iter().any(|tier| tier["id"] == "priority") {
         tiers.push(json!({"id":"priority","name":"Fast","description":"Faster responses"}));
     } else if !fast {
         tiers.retain(|tier| tier["id"] != "priority");

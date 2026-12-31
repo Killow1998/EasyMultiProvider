@@ -7,11 +7,47 @@ const RESIZED_IMAGE_BYTES: u64 = 7373;
 const MAX_PATCHES: u64 = 10_000;
 
 pub(super) fn estimate(payload: &Value, protocol: &str) -> Option<u64> {
+    estimate_excluding(payload, protocol, None)
+}
+
+pub(super) fn estimate_excluding(
+    payload: &Value,
+    protocol: &str,
+    exclude: Option<fn(&Value) -> bool>,
+) -> Option<u64> {
     let root = payload.as_object()?;
     protocol_fields(protocol)?
         .iter()
         .filter_map(|field| root.get(*field))
-        .try_fold(0, |total, value| Some(total + estimate_json_tokens(value)?))
+        .try_fold(0_u64, |total, value| {
+            let tokens = match value {
+                Value::Array(items) => estimate_items_excluding(items, exclude)?,
+                _ => estimate_json_tokens(value)?,
+            };
+            total.checked_add(tokens)
+        })
+}
+
+pub(super) fn estimate_wire(payload: &Value, protocol: &str) -> Option<u64> {
+    let estimate = estimate(payload, protocol)?;
+    if protocol != "responses" {
+        return Some(estimate);
+    }
+    payload["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "reasoning" && item["encrypted_content"].is_null())
+        .filter_map(|item| item["content"].as_array())
+        .try_fold(estimate, |total, parts| {
+            let bytes: u64 = parts
+                .iter()
+                .filter(|part| part["type"] == "reasoning_text")
+                .filter_map(|part| part["text"].as_str())
+                .map(|text| text.len() as u64)
+                .sum();
+            total.checked_add(bytes.div_ceil(4))
+        })
 }
 
 pub fn estimate_json_tokens(value: &Value) -> Option<u64> {
@@ -22,9 +58,19 @@ pub fn estimate_json_tokens(value: &Value) -> Option<u64> {
 }
 
 pub fn estimate_items(items: &[Value]) -> Option<u64> {
-    items.iter().try_fold(0, |tokens, item| {
-        Some(tokens + visible_bytes(item, 1)?.div_ceil(4))
-    })
+    estimate_items_excluding(items, None)
+}
+
+pub(super) fn estimate_items_excluding(
+    items: &[Value],
+    exclude: Option<fn(&Value) -> bool>,
+) -> Option<u64> {
+    items
+        .iter()
+        .filter(|item| !exclude.is_some_and(|exclude| exclude(item)))
+        .try_fold(0_u64, |tokens, item| {
+            tokens.checked_add(visible_bytes(item, 1)?.div_ceil(4))
+        })
 }
 
 fn visible_bytes(value: &Value, depth: usize) -> Option<u64> {

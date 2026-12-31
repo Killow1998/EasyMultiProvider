@@ -130,7 +130,7 @@
 <script src="/assets/management-events.js"></script>
 <script src="/assets/quota-display.js"></script>
 <script src="/assets/context-help.js"></script><script src="/assets/config-draft.js"></script>
-<script src="/assets/settings.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
+<script src="/assets/settings.js"></script><script src="/assets/copy-storage.js"></script><script src="/assets/storage.js"></script><script src="/assets/copy-grants.js"></script><script src="/assets/management-grants.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
 <script src="/assets/collaboration-comparison.js"></script>
 <script src="/assets/module-panel.js"></script>
 <script src="/assets/routing-settings.js"></script>
@@ -247,7 +247,9 @@ const moduleBackgrounds = createModuleBackgrounds({
   rememberNotices:entries => notifications.remember(entries), showNotice:(...args) => notifications.show(...args),
   withdrawNotice:id => notifications.withdraw(id)
 });
-const settings = createSettings({api, notice, modules:moduleSettings, quotaDisplay, draftFor, openModal, $, esc, t, tr, help:shadowHelp, contextHelp, openAppIcon:back=>appIcon.open(back), presentationOptions:quotaChoice => presentationSettingsHtml(quotaChoice), collaborationHelp:collaborationComparison, feedbackSettings:() => feedback.toggleHtml()});
+const managementGrants = createManagementGrants({api, openModal, setModalSubmit, $, esc, tr, copyText});
+const storage = createStorage({api, openModal, $, esc, tr, copyText, notice, language:() => language});
+const settings = createSettings({api, notice, modules:moduleSettings, quotaDisplay, draftFor, openModal, $, esc, t, tr, help:shadowHelp, contextHelp, openAppIcon:back=>appIcon.open(back), openManagementGrants:managementGrants.open, openStorage:storage.open, presentationOptions:quotaChoice => presentationSettingsHtml(quotaChoice), collaborationHelp:collaborationComparison, feedbackSettings:() => feedback.toggleHtml(shadowHelp)});
 const {open:openSettings, toggle:toggleSetting} = settings;
 function selectableServiceState() {
   return {...state, accounts:(state.accounts || []).filter(account => !(account.team_shared && account.duplicate))};
@@ -327,7 +329,7 @@ const officialProviders = {
   openai: {id:'openai', name:'OpenAI', base_url:'https://api.openai.com/v1', protocol:'responses', auth_mode:'api_key', hint:'OpenAI Responses API'},
   gemini: {id:'gemini', name:'Gemini AI Studio', base_url:'https://generativelanguage.googleapis.com/v1beta/openai', protocol:'chat_completions', auth_mode:'api_key', hint:'Google OpenAI-compatible API'},
   anthropic: {id:'anthropic', name:'Anthropic API', base_url:'https://api.anthropic.com/v1', protocol:'anthropic_messages', auth_mode:'anthropic_api_key', hint:'Anthropic Messages API'},
-  deepseek: {id:'deepseek', name:'DeepSeek', base_url:'https://api.deepseek.com', protocol:'chat_completions', auth_mode:'api_key', hint:'DeepSeek OpenAI-compatible API'},
+  deepseek: {id:'deepseek', name:'DeepSeek', base_url:'https://api.deepseek.com', protocol:'auto', auth_mode:'api_key', hint:'DeepSeek OpenAI-compatible API'},
   inception: {id:'inception', name:'Inception', base_url:'https://api.inceptionlabs.ai/v1', protocol:'chat_completions', auth_mode:'api_key'},
   openrouter: {id:'openrouter', name:'OpenRouter', base_url:'https://openrouter.ai/api/v1', protocol:'responses', auth_mode:'api_key', hint:'OpenRouter OpenAI-compatible API'},
   xai: {id:'xai', name:'xAI', base_url:'https://api.x.ai/v1', protocol:'responses', auth_mode:'api_key', hint:'xAI Grok Responses API'},

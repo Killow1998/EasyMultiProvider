@@ -56,6 +56,8 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
         "/assets/usage-report.js" => include_bytes!("../web/usage-report.js"),
         "/assets/management-events.js" => include_bytes!("../web/management-events.js"),
         "/assets/management-client.js" => include_bytes!("../web/management-client.js"),
+        "/assets/copy-grants.js" => include_bytes!("../web/copy-grants.js"),
+        "/assets/management-grants.js" => include_bytes!("../web/management-grants.js"),
         "/assets/quota-history.js" => include_bytes!("../web/quota-history.js"),
         "/assets/quota-display.js" => include_bytes!("../web/quota-display.js"),
         "/assets/copy-modules.js" => include_bytes!("../web/copy-modules.js"),
@@ -63,6 +65,8 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
         "/assets/module-settings.js" => include_bytes!("../web/module-settings.js"),
         "/assets/config-draft.js" => include_bytes!("../web/config-draft.js"),
         "/assets/settings.js" => include_bytes!("../web/settings.js"),
+        "/assets/copy-storage.js" => include_bytes!("../web/copy-storage.js"),
+        "/assets/storage.js" => include_bytes!("../web/storage.js"),
         "/assets/collaboration-comparison.js" => {
             include_bytes!("../web/collaboration-comparison.js")
         }

@@ -5,11 +5,18 @@ use emp_codex::configuration::IntegrationManager;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryRestore {
+    BestEffort,
+    Required,
+}
+
 pub(crate) fn restore_native_configuration(
     manager: &IntegrationManager,
     search: &emp_codex::configuration::search::SearchFeatureManager,
     preferences: &emp_codex::configuration::preferences::CodexPreferences,
     home: &std::path::Path,
+    history: HistoryRestore,
 ) -> Result<
     (
         emp_codex::configuration::IntegrationResult,
@@ -23,12 +30,18 @@ pub(crate) fn restore_native_configuration(
         .relation
         == "other"
     {
+        if history == HistoryRestore::Required {
+            return Err("native_configuration_conflict");
+        }
         let result = manager
             .restore()
             .map_err(|_| "native_configuration_restore_failed")?;
         return Ok((result, serde_json::Value::Null));
     }
     let migration = emp_codex::history::repair::repair_idle_before_native_restore(home);
+    let history_complete = migration
+        .as_ref()
+        .is_ok_and(|(_, report)| report.threads_deferred == 0 && report.threads_skipped == 0);
     let (history_lock, report) = match migration {
         Ok((lock, report)) => {
             let status = if report.threads_deferred > 0 {
@@ -53,6 +66,9 @@ pub(crate) fn restore_native_configuration(
         && std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice())
     {
         let _ = emp_state::atomic_write_private_state(&path, &bytes);
+    }
+    if history == HistoryRestore::Required && !history_complete {
+        return Err("native_history_unverified");
     }
     preferences
         .restore()
@@ -114,6 +130,7 @@ impl IntegrationState {
             &self.search,
             &self.preferences,
             &self.codex_home,
+            HistoryRestore::BestEffort,
         )?;
         if let Ok(mut saved) = self.history_restore.lock() {
             *saved = report;

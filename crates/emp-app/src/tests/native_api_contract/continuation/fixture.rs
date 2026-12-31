@@ -33,6 +33,7 @@ pub(super) enum Fault {
     None,
     DisconnectIncremental,
     DisconnectIncrementalAfterControl,
+    DisconnectIncrementalAfterResponse,
     RejectRewrittenCodeMode,
     DisconnectFull,
     DisconnectFullOnce,
@@ -263,7 +264,7 @@ impl Upstream {
                         }
                         let fault_applies = match fault {
                             Fault::BusyCpa | Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
-                            Fault::DisconnectIncremental | Fault::DisconnectIncrementalAfterControl | Fault::RejectIncremental | Fault::ExpireIncremental | Fault::StatelessCpa => body["previous_response_id"].is_string(),
+                            Fault::DisconnectIncremental | Fault::DisconnectIncrementalAfterControl | Fault::DisconnectIncrementalAfterResponse | Fault::RejectIncremental | Fault::ExpireIncremental | Fault::StatelessCpa => body["previous_response_id"].is_string(),
                             Fault::RejectRewrittenCodeMode => body["input"].as_array().unwrap().iter().any(|item| {
                                 item["type"] == "additional_tools" && item["tools"].as_array().is_some_and(|tools| {
                                     tools.iter().any(|tool| tool["name"] == "emp_collaboration")
@@ -281,7 +282,13 @@ impl Upstream {
                                 Fault::DisconnectIncremental => { ws.close(1011, "synthetic disconnect"); break; }
                                 Fault::DisconnectIncrementalAfterControl => {
                                     ws.send_json(&json!({"type":"codex.rate_limits","rate_limits":null})).unwrap();
+                                    ws.send_json(&json!({"type":"keepalive"})).unwrap();
                                     ws.close(1000, "");
+                                    break;
+                                }
+                                Fault::DisconnectIncrementalAfterResponse => {
+                                    ws.send_json(&json!({"type":"response.created","response":{"id":"fixture-response","status":"in_progress"}})).unwrap();
+                                    ws.close(1012, "synthetic private close reason");
                                     break;
                                 }
                                 Fault::RejectRewrittenCodeMode => {

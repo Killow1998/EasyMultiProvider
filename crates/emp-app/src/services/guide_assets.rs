@@ -17,6 +17,17 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
     Some(reply.with_header("Cache-Control", "no-store"))
 }
 
+pub(super) fn matches_embedded(name: &str, path: &std::path::Path) -> bool {
+    let Some(resource) = Resource::find(name) else {
+        return false;
+    };
+    let bytes = match resource {
+        Resource::Markdown(bytes) | Resource::Png(bytes) | Resource::Gif(bytes) => bytes,
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.len() == bytes.len() as u64)
+        && emp_state::read_file_limited(path, bytes.len()).is_ok_and(|actual| actual == bytes)
+}
+
 enum Resource {
     Markdown(&'static [u8]),
     Png(&'static [u8]),

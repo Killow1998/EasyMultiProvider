@@ -48,7 +48,8 @@ function createCallReports({api, getActivity, getState, openModal, $, esc, tr, m
     const client = [caller,row.client_kind].filter(Boolean).join(' · ');
     const session = row.session_name || sessionId.slice(0,12) || row.caller_name || row.client_kind || tr('reports.api_call');
     const selected = modelDisplayName(row.selected_name || row.client_model || row.model_id);
-    const operation = ({image_generation:tr("reports.image_generation"),image_edit:tr("reports.image_edit"),agent_task_recovery:tr("reports.agent_task_recovery"),history_summary:tr('reports.history_summary'),memory_extraction:tr('reports.memory_extraction'),memory_consolidation:tr('reports.memory_consolidation')})[row.route];
+    const operation = ({composer_predictions:tr('reports.composer_predictions'),sidechat:tr('reports.bill_sidechat')})[row.session_kind]
+      || ({image_generation:tr("reports.image_generation"),image_edit:tr("reports.image_edit"),agent_task_recovery:tr("reports.agent_task_recovery"),history_summary:tr('reports.history_summary'),memory_extraction:tr('reports.memory_extraction'),memory_consolidation:tr('reports.memory_consolidation')})[row.route];
     const returned = row.response_model || (row.state === 'active' ? tr("reports.awaiting_response") : '—');
     const review = callModel(row) === reviewModel;
     const subtitle = review
@@ -59,7 +60,11 @@ function createCallReports({api, getActivity, getState, openModal, $, esc, tr, m
     const models = [operation ? field(tr("reports.operation"),operation) : '',field(tr(selectedLabel), selected),field(tr("reports.sent_upstream"),row.upstream_model || '—'),field(tr("reports.reported_upstream"),returned),field(tr('reports.requested_effort'),effort(row.requested_effort)),field(tr('reports.reported_effort'),effort(row.reported_effort)),field(tr('reports.requested_tier'),row.requested_service_tier === null ? tr('reports.not_specified') : row.requested_service_tier === undefined ? tr('reports.not_reported') : tier(row.requested_service_tier)),field(tr('reports.reported_tier'),tier(row.reported_service_tier))].join('');
     const inputs = n(row.input_tokens), outputs = n(row.output_tokens), cached = n(row.cached_input_tokens), written = n(row.cache_write_tokens), cost = row.pricing?.price_issue ? null : n(row.pricing?.cost_nanos);
     const uncached = inputs !== null && cached !== null && written !== null && cached + written <= inputs ? inputs - cached - written : null;
-    const usage = [usageField(tr("reports.input_tokens"),inputs),usageField(tr("reports.output_tokens"),outputs),usageField(tr("reports.cache_read"),cached),usageField(tr("reports.cache_write"),written),usageField(tr("reports.uncached_input"),uncached),usageField(tr("reports.reasoning_tokens"),n(row.reasoning_tokens)),field(tr("reports.input_cache_rate"),rate(cached,inputs)),field(tr("reports.output_cache_rate"),tr("reports.not_applicable")),usageField(tr("reports.api_estimate_usd"),cost === null ? null : cost/1e9,true)].join('');
+    const estimateLabel = tr('reports.api_estimate_usd');
+    const estimate = row.pricing?.price_issue === 'composer_prediction_no_api_estimate'
+      ? field(estimateLabel,tr('reports.composer_prediction_no_api_estimate'))
+      : usageField(estimateLabel,cost === null ? null : cost/1e9,true);
+    const usage = [usageField(tr("reports.input_tokens"),inputs),usageField(tr("reports.output_tokens"),outputs),usageField(tr("reports.cache_read"),cached),usageField(tr("reports.cache_write"),written),usageField(tr("reports.uncached_input"),uncached),usageField(tr("reports.reasoning_tokens"),n(row.reasoning_tokens)),field(tr("reports.input_cache_rate"),rate(cached,inputs)),field(tr("reports.output_cache_rate"),tr("reports.not_applicable")),estimate].join('');
     const performance = [field(tr("reports.duration"),seconds(row.duration_ms)),field('TTFT',seconds(row.first_content_ms)),field(tr("reports.end_to_end_tps"),tps(row.tokens_per_second)),field(tr("reports.generation_tps"),tps(row.generation_tokens_per_second)),field(tr("reports.turn_tool_time"),n(row.turn_tool_ms) === null ? esc(tr("reports.timing_unavailable")) : seconds(row.turn_tool_ms)),field(tr("reports.attempts"),number(row.attempts))].join('');
     const declarations = (row.model_declarations || []).map(item => `<li><code>${esc(/^service-[a-f0-9]{8}\//i.test(item.model) ? modelDisplayName(item.model) : item.model)}</code> · ${esc(item.source)}${item.terminal ? ' · '+tr("reports.terminal") : ''}</li>`).join('');
     const retries = (row.retries || []).map(item => {

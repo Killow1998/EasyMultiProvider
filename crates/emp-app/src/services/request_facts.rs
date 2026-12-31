@@ -153,9 +153,14 @@ pub(super) fn facts(
         || super::auto_review::is_auto_review_model(model)
     {
         json!("review")
-    } else if text(&metadata["forked_from_thread_id"]).is_some() {
+    } else if metadata["thread_source"] == "composer_predictions"
+        && (metadata["turn_trigger"] == "composer_predictions" || body["generate"] == false)
+    {
+        json!("composer_predictions")
+    } else if metadata["thread_source"] == "sidechat" {
         json!("sidechat")
     } else if (thread.is_some() || session.is_some())
+        && parent.is_none()
         && memory_kind.is_none()
         && !crate::services::events::codex_client(headers)
     {
@@ -271,6 +276,12 @@ pub(super) fn request_bytes(body: &Value) -> usize {
     counter.serialized_bytes
 }
 
+pub(super) fn compact_bytes(value: &Value) -> u64 {
+    let mut counter = RequestJsonCounter::default();
+    serde_json::to_writer(&mut counter, value).expect("JSON Value serialization is infallible");
+    counter.serialized_bytes as u64
+}
+
 #[derive(Default)]
 struct RequestJsonCounter {
     serialized_bytes: usize,
@@ -289,8 +300,43 @@ impl Write for RequestJsonCounter {
 
 #[cfg(test)]
 mod tests {
-    use super::{reasoning_effort, request_bytes};
+    use super::{facts, reasoning_effort, request_bytes};
     use serde_json::{Value, json};
+
+    #[test]
+    fn native_turn_purpose_does_not_follow_parentage_or_model_names() {
+        let parent = "parent";
+        for (source, trigger, expected) in [
+            ("", "", Value::Null),
+            ("prediction", "", Value::Null),
+            ("composer_predictions", "", Value::Null),
+            ("", "composer_predictions", Value::Null),
+            (
+                "final_answer_resampling",
+                "final_answer_resampling",
+                Value::Null,
+            ),
+            ("sidechat", "", json!("sidechat")),
+            (
+                "composer_predictions",
+                "composer_predictions",
+                json!("composer_predictions"),
+            ),
+        ] {
+            let metadata = json!({"thread_id":"child","forked_from_thread_id":parent,
+                "thread_source":source,"turn_trigger":trigger,"sampling_request_id":"sample"});
+            let headers = [("x-codex-turn-metadata".into(), metadata.to_string())].into();
+            let body = json!({"model":"example/composer_predictions"});
+            let from_header = facts(&body, &headers, None);
+            assert_eq!(from_header["session_kind"], expected);
+            assert_eq!(from_header["parent_thread_id"], parent);
+            let body = json!({"model":"example/model", "client_metadata":{"x-codex-turn-metadata": metadata.to_string()}});
+            assert_eq!(
+                facts(&body, &Default::default(), None)["session_kind"],
+                expected
+            );
+        }
+    }
 
     #[test]
     fn effort_is_a_fact_with_no_default_or_content_retention() {

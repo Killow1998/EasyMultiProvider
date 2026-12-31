@@ -35,8 +35,8 @@ pub use websocket::websocket_codec;
 pub use websocket::{
     AsyncClientWebSocket, ClientWebSocketError, DEFAULT_WEBSOCKET_MESSAGE_BYTES, LocalWebSocket,
     MAX_RESPONSES_WEBSOCKET_BYTES, UploadReply, WebSocketError, WebSocketEvent, WebSocketHandshake,
-    WebSocketReader, WebSocketTraffic, WebSocketUpload, WebSocketWriter, split_websocket,
-    websocket_accept,
+    WebSocketPeerClose, WebSocketReader, WebSocketTraffic, WebSocketUpload, WebSocketWriter,
+    split_websocket, websocket_accept,
 };
 
 pub async fn bind_loopback() -> std::io::Result<(tokio::net::TcpListener, std::num::NonZeroU16)> {

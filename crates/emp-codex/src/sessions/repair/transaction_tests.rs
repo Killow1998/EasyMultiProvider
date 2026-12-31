@@ -273,3 +273,36 @@ fn preparing_recovery_rejects_and_preserves_symlink_artifacts() {
     );
     assert_eq!(fs::read(&fixture.target_path).unwrap(), fixture.before);
 }
+
+#[test]
+fn old_backups_require_both_images_and_a_complete_zstd_stream() {
+    use crate::sessions::repair::clean_committed_backups;
+    let f = fixture();
+    let mut manifest = preparing_manifest(&f);
+    fs::write(&f.backup_path, &f.before).unwrap();
+    fs::write(&f.target_path, &f.after).unwrap();
+    assert_eq!(clean_committed_backups(&f.home).unwrap().retained_files, 1);
+    manifest.status = "committed".to_owned();
+    write_manifest(&f.manifest_path, &manifest).unwrap();
+    fs::write(&f.target_path, &f.before).unwrap();
+    assert_eq!(clean_committed_backups(&f.home).unwrap().retained_files, 1);
+    fs::write(&f.target_path, &f.after).unwrap();
+    fs::write(&f.backup_path, vec![0; f.before.len()]).unwrap();
+    assert_eq!(clean_committed_backups(&f.home).unwrap().retained_files, 1);
+    fs::write(&f.backup_path, &f.before).unwrap();
+    fs::remove_file(&f.target_path).unwrap();
+    let archived = f.home.join("archived_sessions");
+    fs::create_dir_all(&archived).unwrap();
+    let target = archived.join(format!("{THREAD_ID}.jsonl.zst"));
+    let mut data = zstd::encode_all(f.after.as_slice(), 1).unwrap();
+    data.extend(zstd::encode_all(&b"later\n"[..], 1).unwrap());
+    fs::write(&target, &data[..data.len() - 1]).unwrap();
+    assert_eq!(clean_committed_backups(&f.home).unwrap().retained_files, 1);
+    fs::write(&target, &data).unwrap();
+    let report = clean_committed_backups(&f.home).unwrap();
+    assert_eq!(report.removed_files, 1);
+    assert_eq!(report.removed_bytes, f.before.len() as u64);
+    assert!(!f.backup_path.exists());
+    assert_eq!(fs::read(target).unwrap(), data);
+    assert_eq!(clean_committed_backups(&f.home).unwrap().removed_files, 0);
+}

@@ -72,6 +72,7 @@ const DEV: &[(&str, &str)] = &[
     ("emp-storage", "emp-test-support"),
     ("emp-transport", "emp-test-support"),
     ("emp-updater", "emp-test-support"),
+    ("empt-server", "emp-test-support"),
     ("xtask", "emp-test-support"),
 ];
 

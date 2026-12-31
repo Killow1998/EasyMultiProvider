@@ -41,6 +41,34 @@ pub(super) fn tool_boundary(items: &[Value], mut cut: usize) -> usize {
     cut
 }
 
+pub(super) fn include_scoped_state_prefix(
+    items: &[Value],
+    cut: usize,
+    keep_scoped_state: Option<fn(&Value) -> bool>,
+) -> usize {
+    let Some(keep) = keep_scoped_state else {
+        return cut;
+    };
+    if !items
+        .get(cut)
+        .is_some_and(|item| item["role"] == "assistant" || tool_role(item) == Some("call"))
+    {
+        return cut;
+    }
+    let preceding = &items[..cut];
+    let length = preceding
+        .iter()
+        .rev()
+        .take_while(|item| item["role"] == "assistant" || keep(item))
+        .count();
+    let start = cut - length;
+    if preceding[start..].iter().any(keep) {
+        start
+    } else {
+        cut
+    }
+}
+
 pub(super) fn split_atomic_units(items: &[Value], tool_exchanges: bool) -> Vec<Vec<Value>> {
     let mut result = Vec::new();
     let mut current = Vec::new();

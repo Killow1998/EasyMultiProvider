@@ -6,6 +6,7 @@ mod e2e {
     mod accounts;
     mod aero;
     mod codex_config;
+    mod deepseek;
     mod forwarding;
     mod management;
     mod migration;

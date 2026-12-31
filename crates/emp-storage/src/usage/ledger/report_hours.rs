@@ -2,6 +2,12 @@ use super::*;
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
     let tx = connection.unchecked_transaction()?;
+    install(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn install(tx: &Connection) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS report_hours (
             hour INTEGER PRIMARY KEY, revision INTEGER NOT NULL
@@ -43,6 +49,5 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             ))?;
         }
     }
-    tx.commit()?;
     Ok(())
 }

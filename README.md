@@ -109,6 +109,10 @@ Open **EMP** from the application menu. Linux also has one-step installers for
 
 ### Command line and settings recovery
 
+Run `EMP status` or `EMP models list --json` without opening a browser. [CLI commands](docs/cli.md) · [Connect another app](docs/shared-management-api.md)
+
+Ask your agent to run `EMP help skill` to read the bundled [management skill](skills/emp-management/SKILL.md) offline. While EMP is running, the same guide is available at `http://127.0.0.1:4200/skill/SKILL.md` on the configured port. No export or plugin is needed.
+
 [Run EMP from a terminal](docs/user-guide.md#command-line) · [Find your settings](docs/user-guide.md#settings-and-updates) · [Recover unreadable settings](docs/user-guide.md#settings-recovery)
 
 ## Tutorials

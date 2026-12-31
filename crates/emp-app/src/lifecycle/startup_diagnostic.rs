@@ -15,7 +15,7 @@ pub(crate) fn record(config: &Path, launch: Launch, updating: bool, error: &AppE
         _ => None,
     };
     let source = match launch {
-        Launch::Server => "cli",
+        Launch::Server | Launch::Shared { .. } => "cli",
         Launch::Desktop if launcher_pid.is_some() => "desktop_detached",
         Launch::Desktop => "desktop",
         Launch::CustomDesktop => "cli_browser",

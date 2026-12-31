@@ -17,7 +17,7 @@ function createSessionBills({api,tr,esc,number,getLanguage}) {
     const rows=[...groups].sort((a,b)=>(b[1].input_tokens+b[1].output_tokens)-(a[1].input_tokens+a[1].output_tokens)).map(([model,row])=>
       ({cells:[`<strong>${esc(model || '—')}</strong>`,count(row,'input_tokens','input_reports'),count(row,'output_tokens','output_reports'),
         count(row,'cached_input_tokens','cache_reports'),count(row,'cache_write_tokens','cache_write_reports'),usd(row)]}));
-    const kinds={conversation:'reports.bill_conversation',review:'reports.bill_review',sidechat:'reports.bill_sidechat',subagent:'reports.bill_subagent',compaction:'reports.bill_compaction',shared:'reports.bill_shared',memory_extraction:'reports.memory_extraction',memory_consolidation:'reports.memory_consolidation'};
+    const kinds={conversation:'reports.bill_conversation',review:'reports.bill_review',sidechat:'reports.bill_sidechat',composer_predictions:'reports.composer_predictions',subagent:'reports.bill_subagent',compaction:'reports.bill_compaction',shared:'reports.bill_shared',memory_extraction:'reports.memory_extraction',memory_consolidation:'reports.memory_consolidation'};
     const parts=(report.components || []).map(row=>{
       const kind=tr(kinds[row.session_kind] || 'reports.bill_related');
       return {cells:[
