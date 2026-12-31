@@ -33,11 +33,16 @@ fn start(workspace: &Workspace, flags: u32) -> Emp {
     Emp::spawn(command)
 }
 
-fn start_in_terminal(workspace: &Workspace) -> (Emp, HWND) {
+fn start_in_terminal(workspace: &Workspace, desktop: bool) -> (Emp, HWND) {
     let mut command = workspace.command();
     command
         .args(workspace.serve_arguments())
         .stdin(std::process::Stdio::null());
+    if desktop {
+        command
+            .arg("--open-browser")
+            .env("EMP_UPDATE_RESULT", "rolled_back");
+    }
     // SAFETY: the caller holds CONSOLE, these are standard handle selectors,
     // and the test runner detaches from its old console before allocating its own.
     unsafe {
@@ -67,11 +72,8 @@ fn start_in_terminal(workspace: &Workspace) -> (Emp, HWND) {
         (window, count)
     };
     let emp = started.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
-    let pid = emp.pid() as u32;
-    assert!(
-        count == members.len() as u32 && members.contains(&pid),
-        "EMP (PID {pid}) must attach to the fixture console; member count={count}, PIDs={members:?}"
-    );
+    assert_eq!(count, if desktop { 1 } else { 2 });
+    assert_eq!(members.contains(&(emp.pid() as u32)), !desktop);
     (emp, window)
 }
 
@@ -117,7 +119,7 @@ fn closing_the_console_restores_before_windows_terminates_emp() {
     let _serial = CONSOLE.lock().unwrap_or_else(|error| error.into_inner());
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
-    let (mut emp, window) = start_in_terminal(&workspace);
+    let (mut emp, window) = start_in_terminal(&workspace, false);
     enable(&emp, &workspace);
     assert!(!window.is_null());
     let mut class = [0u16; 128];
@@ -154,6 +156,16 @@ fn closing_the_console_restores_before_windows_terminates_emp() {
     }
     let _ = emp.wait_exit();
     assert_native(&workspace);
+}
+
+#[test]
+fn desktop_relaunch_stays_out_of_the_launchers_terminal() {
+    let _serial = CONSOLE.lock().unwrap_or_else(|error| error.into_inner());
+    let workspace = Workspace::new();
+    let (mut emp, _) = start_in_terminal(&workspace, true);
+    assert_eq!(emp.anonymous("GET", "/healthz").status, 200);
+    assert_eq!(emp.post("/api/quit", &serde_json::json!({})).status, 200);
+    assert_clean_exit(&mut emp, &workspace);
 }
 
 #[test]

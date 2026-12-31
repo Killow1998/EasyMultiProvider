@@ -372,9 +372,9 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 .settings-list{min-width:0}
 .setting-row.module-row{display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,1.6fr) auto;gap:18px}
 .module-identity{display:flex;align-items:center;gap:10px;min-height:42px}
-.module-icon{display:grid;place-items:center;flex:none;width:34px;height:34px;border:1px solid var(--border);border-radius:8px;background:var(--panel-soft);color:var(--text)}
+.module-icon,.settings-icon{display:grid;place-items:center;flex:none;width:34px;height:34px;border:1px solid var(--border);border-radius:8px;background:var(--panel-soft);color:var(--text)}
 .module-icon[data-active]{border-color:var(--success);box-shadow:inset 0 0 0 1px var(--success)}
-.module-icon .ui-icon{width:18px;height:18px}
+.module-icon .ui-icon,.settings-icon .ui-icon{width:18px;height:18px}
 .module-version:empty{display:none}
 .module-version{margin-top:3px;color:var(--muted);font-size:12px}
 .module-update{padding:10px 12px}
@@ -399,12 +399,11 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 .module-actions{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
 .module-actions .icon-only{display:grid;place-items:center;width:34px;height:34px;padding:0;margin:0}
 @media(max-width:640px){.setting-row.module-row{grid-template-columns:minmax(120px,2fr) minmax(0,3fr);gap:10px}.module-actions{grid-column:1/-1;justify-self:end}}
-.settings-choices{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(min-width:761px){.settings-choices:has(> :nth-child(3):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}}
 .form-links{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px}
-.settings-choices .choice{height:auto;margin:0}
+.settings-choices .choice{display:flex;align-items:center;justify-content:flex-start;gap:12px;height:auto;margin:0;padding:14px}
 .login-choice-group{min-width:0;border:0;margin:0 0 16px;padding:0}
 .login-choice-group legend{margin-bottom:8px;color:var(--muted);font-size:13px}
-@media(max-width:760px){.settings-choices{grid-template-columns:1fr}}
 .setting-row{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:14px 0;border-bottom:1px solid var(--border)}
 .setting-row>button[data-icon="chevron-right"]{justify-content:center;flex:none;width:32px;height:32px;margin:0;padding:0}
 .setting-switch{--switch-width:36px;--switch-height:22px;--switch-inset:3px;position:relative;flex:none;width:var(--switch-width);min-width:var(--switch-width);max-width:var(--switch-width);height:var(--switch-height);min-height:var(--switch-height);max-height:var(--switch-height);margin:0;padding:0;border:0;border-radius:99px;background:var(--border-strong);box-shadow:none}

@@ -1,4 +1,4 @@
-function createSettings({draftFor, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, openManagementGrants, openStorage, presentationOptions = () => '', collaborationHelp = () => '', feedbackSettings = () => ''}) {
+function createSettings({draftFor, openModal, api, notice, uiIcon, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, openManagementGrants, openStorage, presentationOptions = () => '', collaborationHelp = () => '', feedbackSettings = () => ''}) {
   async function openDecisionConnection(back, current = () => true, signal) {
     if (modules?.configurable('gateway') !== false) return modules.openOptions('gateway', back);
     const data = await api('/api/decisions/connection', {signal});
@@ -15,17 +15,19 @@ function createSettings({draftFor, openModal, api, notice, modules = null, $, es
   let settingsDraft;
   function openSettings(section) {
     const categories = [
-      ['general', 'models.settings_general', 'models.settings_general_help'],
-      ['external', 'models.settings_external', 'models.settings_external_help'],
-      ['native', 'models.settings_native', 'models.settings_native_help'],
-      ...(!window.EMP_PREVIEW ? [['storage', 'storage.title', 'storage.description']] : [])
+      {id:'general', icon:'settings', title:'models.settings_general', description:'models.settings_general_help'},
+      {id:'storage', icon:'drive', title:'storage.title', description:'storage.description'},
+      {id:'external', icon:'globe', title:'models.settings_external', description:'models.settings_external_help'},
+      {id:'native', icon:'chip', title:'models.settings_native', description:'models.settings_native_help'}
     ];
     if (!section) {
-      openModal(t('settings_menu'), `<div class="choice-grid settings-choices">${categories.map(([id, title, description]) => `<button type="button" class="choice" data-settings-category="${id}"><strong>${tr(title)}</strong><small>${tr(description)}</small></button>`).join('')}</div>`, '', null, null, {reopen:openSettings});
+      const visible = categories.filter(({id}) => id !== 'storage' || !window.EMP_PREVIEW);
+      openModal(t('settings_menu'), `<div class="choice-grid settings-choices">${visible.map(({id, icon, title, description}) => `<button type="button" class="choice" data-settings-category="${id}"><span class="settings-icon">${uiIcon(icon)}</span><span><strong>${tr(title)}</strong><small>${tr(description)}</small></span></button>`).join('')}</div>`, '', null, null, {reopen:openSettings});
       $('modal_body').querySelectorAll('[data-settings-category]').forEach(button => button.onclick = () => openSettings(button.dataset.settingsCategory));
       return;
     }
-    if (section === 'storage') return openStorage(openSettings);
+    const {title} = categories.find(({id}) => id === section);
+    if (section === 'storage') return openStorage(openSettings, title);
     const reopen = () => openSettings(section);
     const state = (settingsDraft = draftFor(reopen)).snapshot;
     const toggle = (id, enabled, label, description) => `<div class="setting-row"><div class="setting-title collaboration-title"><span id="setting-${id}-label">${esc(tr(label))}</span>${help(tr(description))}</div><button type="button" class="setting-switch" role="switch" aria-checked="${enabled}" aria-labelledby="setting-${id}-label" data-ui-action="setting-toggle" data-id="${id}"></button></div>`;
@@ -46,7 +48,7 @@ function createSettings({draftFor, openModal, api, notice, modules = null, $, es
       external:collaboration + toggle('subscription_search', state.subscription_search?.enabled !== false, 'models.codex_web_search_for_external_models', 'models.use_a_codex_subscription_for_external_model_web_searches') + decision,
       native:background + ultra + routing
     };
-    openModal(tr(categories.find(([id]) => id === section)[1]), `<div class="settings-list" data-settings-section="${section}">${rows[section]}</div>`, '', null, null, {back:openSettings, reopen});
+    openModal(tr(title), `<div class="settings-list" data-settings-section="${section}">${rows[section]}</div>`, '', null, null, {back:openSettings, reopen});
     const decisionButton = $('modal_body').querySelector('[data-decision-open]');
     const iconButton = $('modal_body').querySelector('[data-app-icon-open]');
     if (iconButton) iconButton.onclick = () => openAppIcon(reopen);

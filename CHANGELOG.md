@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.18.1 (2026-12-31)
+
+### 中文
+
+**更新与模组**
+
+- **Core 和模组分开发行。** 本次只更新 Core。已安装且兼容的模组继续使用，缺少必需的包时再从模组自己的发布页下载。停用的模组保持停用。
+- **检查更新不再依赖整份发布列表。** EMP 先查最新版，按需读取历史说明。检查失败时，不再把缓存的旧版本显示成更新目标。
+- **从旧版升级。** 如果旧版提示缺少模组包，请等相关任务完成后先停用该模组，升级 Core 后再安装或启用。若无法读取版本信息，可正常退出 EMP 后手动安装 Core。只有旧设置、没有安装记录时，请到「模组」安装对应模组，无需删除设置。
+
+**桌面与设置**
+
+- **Windows 桌面启动、更新和回退不再主动连接或打开终端。** 前台命令行仍保留输出。
+- **修复部分服务的额度显示。** 设置页的四个入口改为带图标的两列布局，窄屏自动切换为单列。
+
+### English
+
+**Updates and modules**
+
+- **Core and modules now ship separately.** This release updates Core only. EMP reuses compatible installed modules and fetches missing required packages from their own releases. Disabled modules stay disabled.
+- **Update checks no longer depend on the entire release list.** EMP checks the latest release first and loads older notes as needed. A failed check no longer shows a cached older version as the update target.
+- **Upgrading from an older version.** If the old updater reports a missing module package, let its tasks finish, disable the module, update Core, then install or enable the module. If the release list cannot be read, quit EMP normally and install Core manually. If you only have settings and no installation record, install the module from Modules. Keep your settings.
+
+**Desktop and settings**
+
+- **On Windows, desktop launches, upgrades and rollbacks no longer request a terminal or attach to one.** Foreground commands still print their output.
+- **Fixed quota display for affected services.** Settings now shows four icons in two columns, switching to one column on narrow screens.
+
 ## 0.18.0 (2026-12-31)
 
 ### 中文

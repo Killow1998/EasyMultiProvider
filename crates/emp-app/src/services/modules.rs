@@ -261,13 +261,17 @@ impl Modules {
             })
             .collect();
         let offers = updater
-            .official_module_releases(&queries, None, true, self.packages.compatible())
+            .official_module_releases(
+                &queries,
+                ModuleDownload::Update(None),
+                self.packages.compatible(),
+            )
             .map_err(|error| error.to_string())?;
         Ok(saved
             .into_keys()
             .zip(offers)
             .filter_map(|(module, offer)| {
-                let offer = offer?;
+                let offer = offer.ok()?;
                 Some(json!({
                     "id":module,
                     "current_version":offer.current_version,
@@ -289,8 +293,7 @@ impl Modules {
             .iter()
             .filter(|(module, install)| {
                 install.enabled
-                    && (!install.has_v3()
-                        && (install.version(None).is_some() || install.previous.is_some())
+                    && (install.legacy_only()
                         || {
                             let running = self.registry.running(**module).runtime;
                             let artifact = running.as_ref().and_then(|active| active.artifact());
@@ -515,30 +518,74 @@ impl Modules {
         let target = release
             .compatibility::<ApiRequirement, HostApi>()
             .map_err(|error| updater.module_preparation_error(error.0))?;
-        if target.core_host_apis.as_ref().is_none_or(Vec::is_empty) {
+        let apis = target.core_host_apis.as_deref().unwrap_or_default();
+        if apis.is_empty() {
             return Err(updater.module_preparation_error("invalid_release"));
         }
         let _changes = self.registry.claim_all();
         let original = self.registry.installs().clone();
         let mut plan = ModulePreparation::default();
-        for (&module, install) in original.iter().filter(|(_, install)| install.enabled) {
-            let running = self.registry.running(module).runtime;
-            let serving = running.as_ref().and_then(|active| active.artifact());
-            let candidate = self
-                .update_candidate(updater, release, &target, module, install, serving)
-                .map_err(|error| {
-                    updater.module_preparation_error(&format!("{}: {error}", module.id()))
-                })?;
-            let Some(artifact) = candidate else {
-                plan.pending_restore.push(module.id().into());
-                continue;
-            };
+        let mut repairs = Vec::new();
+        let mut require = |module: Module, artifact: Artifact| {
             plan.required.push(PreparedModule {
                 id: module.id().into(),
                 host_api: 3,
                 version: artifact.version,
                 digest: artifact.digest,
             });
+        };
+        for (&module, install) in original.iter().filter(|(_, install)| install.enabled) {
+            if !apis.iter().any(|api| api.major == 3) {
+                return Err(updater
+                    .module_preparation_error(&format!("{}: incompatible_module", module.id())));
+            }
+            if install.legacy_only() {
+                plan.pending_restore.push(module.id().into());
+                continue;
+            }
+            let running = self.registry.running(module).runtime;
+            let serving = running.as_ref().and_then(|active| active.artifact());
+            if let Some(artifact) = self.reusable_module(&target, module, install, serving) {
+                require(module, artifact);
+            } else {
+                repairs.push((module, self.release_query(module, install, serving)));
+            }
+        }
+        if !repairs.is_empty() {
+            let (modules, queries): (Vec<_>, Vec<_>) = repairs.into_iter().unzip();
+            let compatible = self.packages.compatible();
+            let offers = updater
+                .official_module_releases(&queries, ModuleDownload::CorePreflight, |record| {
+                    compatible(record)
+                        && apis.iter().any(|api| record.host_api.accepts(*api))
+                        && target
+                            .core_required_capabilities
+                            .as_ref()
+                            .and_then(|all| all.get(&record.id))
+                            .is_none_or(|required| {
+                                required.iter().all(|(name, version)| {
+                                    record.capabilities.get(name) == Some(version)
+                                })
+                            })
+                })
+                .map_err(|error| {
+                    let ids = queries
+                        .iter()
+                        .map(|query| query.id)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    updater.core_release_error(error, &ids)
+                })?;
+            for (module, offer) in modules.into_iter().zip(offers) {
+                let artifact = offer
+                    .map_err(|error| error.to_string())
+                    .and_then(|offer| self.packages.stage(module, updater, offer.release, true))
+                    .and_then(|artifact| self.probe_update(module, &artifact))
+                    .map_err(|error| {
+                        updater.module_preparation_error(&format!("{}: {error}", module.id()))
+                    })?;
+                require(module, artifact);
+            }
         }
         let plan = Arc::new(plan);
         *self.packages.preparing.lock().unwrap() = Arc::downgrade(&plan);
@@ -564,80 +611,51 @@ impl Modules {
         })
     }
 
-    fn update_candidate(
+    fn reusable_module(
         &self,
-        updater: &UpdateManager,
-        release: &CoreRelease,
         target: &Compatibility<ApiRequirement, HostApi>,
         module: Module,
         install: &Install,
         serving: Option<&Artifact>,
-    ) -> Result<Option<Artifact>, String> {
+    ) -> Option<Artifact> {
         let id = module.id();
-        let apis = target.core_host_apis.as_deref().unwrap_or_default();
-        if !apis.iter().any(|api| api.major == 3) {
-            return Err("incompatible_module".into());
-        }
-        if !install.has_v3() && install.selected_digest().is_some() {
-            return Ok(None);
-        }
         let requirements = target
             .core_required_capabilities
             .as_ref()
             .and_then(|all| all.get(id));
-        let known = requirements.is_none_or(|required| {
+        if requirements.is_some_and(|required| {
             required
                 .iter()
-                .all(|(name, version)| required_capabilities(id).contains(&(name, *version)))
-        });
-        let verified = |artifact: &Artifact| self.packages.verified_path(id, &artifact.digest);
-        if let Some(artifact) = serving
-            && known
-            && verified(artifact).is_ok()
-        {
-            return Ok(Some(artifact.clone()));
+                .any(|(name, version)| !required_capabilities(id).contains(&(name, *version)))
+        }) {
+            return None;
         }
-        let probe_v3 = |artifact: &Artifact| -> Result<Artifact, String> {
-            let prepared = self
-                .v3
-                .prepare(self, module, artifact, verified(artifact)?, false);
-            if let Err(StartError::Candidate(reason)) = prepared {
-                self.packages
-                    .rejected_v3
-                    .record(id, &artifact.version, &artifact.digest, reason);
-            }
-            Ok(prepared.map_err(|error| error.code())?.artifact.clone())
-        };
-        if known {
-            for artifact in install.v3_candidates() {
-                if !self
+        if let Some(artifact) = serving
+            && self.packages.verified_path(id, &artifact.digest).is_ok()
+        {
+            return Some(artifact.clone());
+        }
+        install
+            .v3_candidates()
+            .filter(|artifact| {
+                !self
                     .packages
                     .rejected_v3
                     .contains(id, &artifact.version, &artifact.digest)
-                    && let Ok(candidate) = probe_v3(artifact)
-                {
-                    return Ok(Some(candidate));
-                }
-            }
+            })
+            .find_map(|artifact| self.probe_update(module, artifact).ok())
+    }
+
+    fn probe_update(&self, module: Module, artifact: &Artifact) -> Result<Artifact, String> {
+        let id = module.id();
+        let path = self.packages.verified_path(id, &artifact.digest)?;
+        let prepared = self.v3.prepare(self, module, artifact, path, false);
+        if let Err(StartError::Candidate(reason)) = prepared {
+            self.packages
+                .rejected_v3
+                .record(id, &artifact.version, &artifact.digest, reason);
         }
-        let compatible = self.packages.compatible();
-        updater
-            .core_module(
-                release,
-                target,
-                id,
-                |record| {
-                    apis.iter().any(|api| record.host_api.accepts(*api))
-                        && compatible(record)
-                        && requirements.is_none_or(|required| {
-                            required.iter().all(|(name, version)| {
-                                record.capabilities.get(name) == Some(version)
-                            })
-                        })
-                },
-                |asset| probe_v3(&self.packages.stage(module, updater, asset, true)?),
-            )
-            .map(Some)
+        Ok(prepared.map_err(|error| error.code())?.artifact.clone())
     }
 }
 
@@ -1187,9 +1205,9 @@ mod team_operations {
 
 #[cfg(test)]
 mod team_operations {
+    use super::{Installs, Module, Packages, json};
     #[cfg(unix)]
-    use super::{Installs, Modules, Startup};
-    use super::{Module, Packages, json};
+    use super::{Modules, Startup};
     use crate::{
         app::ServerState,
         modules::{
@@ -1427,15 +1445,20 @@ mod team_operations {
         let history = "5".repeat(64);
         let legacy_previous = "6".repeat(64);
         let serving = "7".repeat(64);
+        let historical: Installs = serde_json::from_value(json!({
+            "decision":{"enabled":true,"versions":{"0.14.3":history}},
+            "gateway":{"enabled":true,"versions":{},"previous":{"digest":legacy_previous,"version":"1.0.0"}},
+            "team":{"enabled":true,"versions":{}}
+        }))
+        .unwrap();
+        assert!(historical[&Module::Decision].legacy_only());
+        assert!(historical[&Module::Gateway].legacy_only());
+        assert!(!historical[&Module::Team].legacy_only());
         let mut record = json!({"gateway":{"enabled":true,"versions":{},
             "artifact":{"digest":legacy,"version":"2.0.0"}}});
         std::fs::write(packages.settings_path(), record.to_string()).unwrap();
         let old = packages.load().unwrap().unwrap();
-        assert!(!old[&Module::Gateway].has_v3());
-        assert_eq!(
-            old[&Module::Gateway].selected_digest(),
-            Some(legacy.as_str())
-        );
+        assert!(old[&Module::Gateway].legacy_only());
         packages.save(&old).unwrap();
         assert_eq!(serde_json::to_value(&old).unwrap(), record);
 
@@ -1448,6 +1471,7 @@ mod team_operations {
         std::fs::write(packages.settings_path(), record.to_string()).unwrap();
         let mut loaded = packages.load().unwrap().unwrap();
         let install = loaded.get_mut(&Module::Gateway).unwrap();
+        assert!(!install.legacy_only());
         install.enabled = false;
         record["gateway"]["enabled"] = json!(false);
         packages.save(&loaded).unwrap();

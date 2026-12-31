@@ -37,6 +37,9 @@ removes both variables from the service environment and checks that feedback is
 off and that the binary reports the intended destination. It sends no reports.
 Without a configured destination, local export and public drafts still work.
 
+This command builds only Core. Use `cargo xtask package-module <id> --host-api 3`
+for a module or `cargo xtask package-server` for the independent workspace server.
+
 The packager then assembles the established archive
 layout, desktop metadata, platform icons, and SHA-256 sidecars under
 `artifacts/`. The Windows and macOS icons are generated once from
@@ -74,8 +77,10 @@ Old generated icon files are removed after a successful launcher update.
 
 `cargo xtask package-smoke` hands a synthetic installation to the packaged
 `--emp-apply-update` worker twice: once to replace it and once with a broken
-candidate that must roll back. On macOS it installs from the real `.dmg`. On
-Linux it also installs the archive with `install-user.sh` into an isolated
+candidate that must roll back. These checks do not require module binaries.
+The package workflow also verifies an upgrade from the published v0.14.3
+package and a rollback to that exact package. On macOS it installs from the
+real `.dmg`. On Linux it also installs the archive with `install-user.sh` into an isolated
 desktop-user home. The packaged runtime and its install/update scripts do not
 require Python.
 The update smoke retains the exited parent's process handle so Windows update
@@ -148,9 +153,9 @@ restricted-permission regressions. Tests use isolated installations; a green
 run does not establish compatibility with every installed desktop App or IDE
 extension, which requires checking the actual runtime and existing user state.
 
-The **Package** workflow builds on five native runners, merges the outputs,
-checks the exact 119-file manifest and each SHA-256 sidecar with
-`cargo xtask validate-release`, and publishes 80 assets. The core downloads are
+For a Core tag, the **Package** workflow builds Core on five native runners,
+merges the outputs and validates the 29-file matrix result and its SHA-256
+sidecars with `cargo xtask validate-release`. It publishes these ten files:
 
 - `EMP.exe`
 - `EMP-linux-x86_64.tar.gz`
@@ -161,33 +166,24 @@ checks the exact 119-file manifest and each SHA-256 sidecar with
 - `EMP-linux-arm64-install.sh`
 - `EMP-macos-x86_64.dmg`
 - `EMP-macos-arm64.dmg`
+- `EMP-module-compat-v1.json` (Core host APIs and required capabilities, with `assets: []`)
 
-Another 20 assets are the four official API2 modules for the five supported
-platforms. The remaining 51 are the five API3 modules for the same platforms,
-each with a `.sha256` sidecar, plus `EMP-module-compat-v1.json`.
-
-A Core release tag must be `v` plus the Cargo workspace version. A standalone
-API3 module tag is `emp-mod-<id>-api3-v<module_version>`; it validates and
-publishes 11 assets: the five platform binaries for that module, their sidecars
-and the compatibility manifest. Build the independent workspace server with
-`cargo xtask package-server`. The tag `empt-server-v<version>` must match
+A Core release tag must be `v` plus the Cargo workspace version. It does not
+build or publish modules. A standalone API3 module tag is
+`emp-mod-<id>-api3-v<module_version>`; it builds only that module and publishes
+its five platform binaries, their SHA-256 sidecars and its compatibility manifest.
+Build the independent workspace server with `cargo xtask package-server`. The tag `empt-server-v<version>` must match
 `crates/empt-server/Cargo.toml`. It publishes the five server binaries and their
 checksums without changing the latest EMP Core release. Server packages do not
-participate in desktop module installation or updates. The API2 assets in the Core
-release remain frozen for older installations. The workflow
-rejects missing or unexpected artifacts, bad checksums, and an existing tag
-that targets another commit. The ad hoc signature checks bundle integrity;
-it does not identify a developer or provide Apple notarization.
+participate in desktop module installation or updates. The workflow rejects
+missing or unexpected artifacts, bad checksums, and an existing tag that targets
+another commit. The ad hoc signature checks bundle integrity; it does not
+identify a developer or provide Apple notarization.
 
-Current Core hosts API3 only. Legacy updaters may still fetch the frozen
-API2 binaries from the Core release. CI sets `EMP_FROZEN_API2_RELEASE=v0.16.7`
-to reuse the original binaries across runner image changes. It checks each
-file's size and SHA-256 against `packaging/api2-freeze.json` before probing
-it, and checks both again before publication. Without that variable, local
-packaging builds from the pinned Git revision. Both paths check the protocol
-and module versions against the pinned source.
-The new Core keeps enabled settings but pauses any API2-only installation
-until it can download a compatible API3 module.
+API2 builds remain available only in existing releases. Current Core hosts
+API3 only and does not start API2 binaries. It retains enabled settings for
+legacy installations and can restore those modules from their own API3 releases.
+Module install, update and runtime checks run separately in **Module E2E**.
 
 The `module-version` rule in `cargo xtask check` compares each changed API3
 crate to the merge base of the configured target. Increase that module's

@@ -6,7 +6,13 @@
 
 EMP 从官方 GitHub Release 读取对应平台的包。独立模组发布标签使用 `emp-mod-<id>-api3-v<版本>`，例如 `emp-mod-decision-api3-v0.11.0`。EMP 核对下载地址、大小和 SHA-256，以及子进程报告的模组 ID、版本和宿主接口。已安装且兼容的模组可离线启动，并可在 Core 升级时复用。单个模组更新后仍保留此前可启动的版本，以便启动失败时回退。
 
-从 v0.14.3 等旧版通过应用内更新升级时，新 Core 不内嵌模组。已启用或留下对应设置的模组保持启用并暂停，联网后自动下载当前版本，下载完成前相应入口不可用。新 Core 启动失败时，旧更新程序会恢复原安装。也可以在模组页手动安装。
+## 升级 Core 时，模组怎么办？
+
+- **已安装的 API3 模组**：兼容时直接复用，不必跟着 Core 更新。需要补包时，更新器从模组自己的发布页下载并核验；找不到兼容包时停止升级，保留原安装。
+- **已安装的 API2 模组**：新 Core 只运行 API3 模组。已启用的模组保留设置，在线升级时迁移到 API3；完成前对应入口暂不可用。已停用的模组不会自动下载或启用，之后可在「模组」中启用。
+- **从 v0.14.3 升级**：旧更新器交接时，EMP 会识别已配置的内置功能。只有设置、没有有效模组安装记录时，无论是旧更新器交接还是手动替换 Core，都需在「模组」中安装对应模组；原有设置保留。
+- **旧更新器提示缺少模组包**：先在「模组」里重新安装提示的模组。也可以等该模组的任务结束后，先停用它，再升级 Core，最后回到「模组」安装或启用。不要为此卸载模组或删除配置。
+- **旧版连版本信息都读不到**：从 [Core 最新发布页](https://github.com/Killow1998/EasyMultiProvider/releases/latest) 下载当前平台安装包，正常退出 EMP 后按原方式更新。按实际需要在「模组」中安装，不必下载整套模组。
 
 ## Aero 上令下效
 
@@ -128,24 +134,15 @@ Team 的 Rust 黑盒入口是 [`tests/e2e/team.rs`](../crates/emp-app/tests/e2e/
 cargo xtask module-e2e --skip-aero
 ```
 
-`module-e2e` 构建 Core、四个模组和 `empt-server`，把 Team 包放进 `EMP_E2E_TEAM_PACKAGES`，再用版本更高的构建目录运行热更新场景。日常只改一个模组时，运行 `cargo build --locked -p emp-mod-decision-api3`，或用 `cargo xtask package-module decision --host-api 3 --output /tmp/emp-decision` 生成该平台的安装资产和校验文件。`decision` 可换成 `gateway`、`aggregate` 或 `team`。完整发行包继续使用 `cargo xtask package`，Aero 使用独立的包。
+`module-e2e` 构建 Core、四个模组和 `empt-server`，把 Team 包放进 `EMP_E2E_TEAM_PACKAGES`，再用版本更高的构建目录运行热更新场景。日常只改一个模组时，运行 `cargo build --locked -p emp-mod-decision-api3`，或用 `cargo xtask package-module decision --host-api 3 --output /tmp/emp-decision` 生成该平台的安装资产和校验文件。`decision` 可换成 `gateway`、`aggregate` 或 `team`。Core 安装包使用 `cargo xtask package`，不包含任何模组。
 
-M01 的逐模组场景用真实 Core 和模组制品，按旧更新程序交付的更新计划与就绪标记触发升级启动。v0.14.3 的直接升级与回滚由 `cargo xtask package-smoke --legacy-core` 验收：已启用的 Decision 保持启用并等待下载，Core 不落地任何旧模组制品。
+M01 逐个使用真实模组制品验收安装、热更新、失败保留和重新启动。v0.14.3 的直接升级与回滚由 `cargo xtask package-smoke --legacy-core` 验收：已启用的 Decision 保持启用并等待下载，Core 不落地任何旧模组制品。
 
 [`scripts/shadow_frontend/e2e_official_modules.py`](../scripts/shadow_frontend/e2e_official_modules.py) 依赖旧协议模组程序，当前版本无法运行，它覆盖的页面流程由 [`tests/web/modules.spec.mjs`](../tests/web/modules.spec.mjs) 承接。
 
-## Core 同标签 API2 打包
+## 发布
 
-Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`](../packaging/api2-freeze.json) 指定的冻结源，只供尚未升级的旧版 Core 更新时下载。新 Core 不内嵌、不安装这些资产，发布清单只声明宿主接口 3。Core 和独立 API3 频道使用候选源码。
-
-日常发布时，CI 设置 `EMP_FROZEN_API2_RELEASE=v0.16.7`，复用已发布的兼容文件，避免构建环境变化导致同一源码产出不同文件。每个平台先核对文件大小和 SHA-256，再实测握手版本。下载或校验失败会停止打包，不改写冻结清单。发布前再次校验全部文件。
-
-只有重新建立冻结基线时才执行以下步骤，不设置 `EMP_FROZEN_API2_RELEASE`：
-
-1. R 发布前最后一次上游同步收口后，把 `commit` 改成该提交的完整 SHA，将二十项资产设为 `"pending"`，并确保原生打包环境的 Git 历史包含该提交。
-2. 在 Windows x64、Linux x64、Linux ARM64、macOS Intel 和 macOS Apple Silicon 上按 [打包工作流](../.github/workflows/package.yml) 的工具链及 release 环境分别执行 `cargo xtask package` 和 `cargo xtask package-smoke`。记录冻结提交、Rust 及链接器或 SDK 版本、打包参数，以及各平台四个资产的 `Hello.version`、`module_version`、字节数和 SHA-256。
-3. 用空的 `CARGO_TARGET_DIR` 和新的 `EMP_PACKAGE_OUTPUT_DIR` 再构建一次。每次打包都会创建干净的冻结构建目录。Windows 打包（原生 MSVC 工具链）自动给链接器加 `/Brepro`，不写入链接时间；参考摘要仍须在两次干净的原生构建得出一致结果后写入。确认两次资产逐项一致后，将 `assets` 中相应文件名的 `"pending"` 替换为 `{"ready":{"sha256":"完整的小写 SHA-256","size":字节数}}`。
-4. 用候选五平台实物运行 `cargo xtask validate-release --tag <R> --artifacts <输出目录> --matrix <矩阵目录>`。存在待定或不匹配的 API2 摘要时，Core 发布校验会失败。
+Core 发布只交付 Core 安装包和宿主兼容声明。官方模组按 `emp-mod-<id>-api3-v<版本>` 独立打包，发布文件包含该模组的五平台制品、SHA-256 校验文件与兼容清单；API2 资产只在已有历史发行版提供。参见[打包与发布流程](packaging.md#build-and-publication)。
 
 ## 模组契约（阶段 5 基线）
 

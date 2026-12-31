@@ -6,9 +6,10 @@ mod parent;
 
 use crate::package::{KillOnDrop, Os, Target, http, reserve_loopback_port};
 use crate::{PRODUCT_NAME, Result, copy, physical, project_root, sha256_file, temporary_directory};
-use emp_modules::Module;
 use emp_updater::extract::extract_candidate;
-use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY, installation_target};
+use emp_updater::worker::{
+    MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY, ModulePreparation, installation_target,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -185,48 +186,6 @@ fn update_in(
         serde_json::json!({"host": "127.0.0.1", "port": port}).to_string(),
     )
     .map_err(error)?;
-    let modules = root.join("state/modules");
-    fs::create_dir_all(&modules).map_err(error)?;
-    let mut installs = serde_json::Map::new();
-    for module in [
-        Module::Decision,
-        Module::Gateway,
-        Module::Aggregate,
-        Module::Team,
-    ] {
-        let asset = package.with_file_name(emp_updater::release::api3_asset(
-            module.id(),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        ));
-        if !asset.is_file() {
-            return Err(format!(
-                "build the module packages first: cargo xtask package-module {} --host-api 3 --output artifacts",
-                module.id()
-            ));
-        }
-        let version = crate::release::api3_version(&project_root(), module)?;
-        let digest = sha256_file(&asset)?;
-        let destination = modules.join(format!(
-            "{}-{digest}{}",
-            module.id(),
-            target.executable_suffix()
-        ));
-        copy(&asset, &destination)?;
-        crate::make_executable(&destination)?;
-        installs.insert(
-            module.id().into(),
-            serde_json::json!({
-                "enabled": true, "versions": {},
-                "by_host_api": {"3": {"artifact": {"digest":digest, "version":version}}},
-            }),
-        );
-    }
-    fs::write(
-        modules.join("modules.json"),
-        serde_json::to_vec(&installs).map_err(|e| e.to_string())?,
-    )
-    .map_err(error)?;
     let mut parent = parent::Parent::start(&installed, root, &config, port)?;
     let plan = serde_json::json!({
         "target": installed_target,
@@ -237,6 +196,7 @@ fn update_in(
         "version": version,
         "nonce": "packaged-smoke",
         "modules_prepared": true,
+        "module_preparation": ModulePreparation::default(),
     });
     let plan_path = job.join("plan.json");
     fs::write(&plan_path, plan.to_string()).map_err(error)?;
@@ -308,42 +268,6 @@ fn update_in(
             reason = "替换或回滚服务以固定间隔轮询健康状态"
         )]
         std::thread::sleep(Duration::from_millis(200));
-    }
-    let session = fs::read(root.join("state/web-session.json")).map_err(error)?;
-    let session: serde_json::Value = serde_json::from_slice(&session).map_err(|e| e.to_string())?;
-    let token = session["token"]
-        .as_str()
-        .ok_or("updated session is unavailable")?;
-    loop {
-        let (status, result) = http(port, "GET", "/api/modules", &[("X-EMP-Session", token)])?;
-        let result: serde_json::Value =
-            serde_json::from_slice(&result).map_err(|e| e.to_string())?;
-        if status == 200
-            && result["modules"].as_array().is_some_and(|modules| {
-                let active = modules.iter().filter(|row| row["active"] == true);
-                active.clone().count() == installs.len()
-                    && installs.iter().all(|(id, install)| {
-                        active.clone().any(|row| {
-                            row["id"] == id.as_str()
-                                && row["active_revision"]
-                                    == install["by_host_api"]["3"]["artifact"]["digest"]
-                        })
-                    })
-            })
-        {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!(
-                "updated EMP did not start all packaged modules: {result}"
-            ));
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "模组状态通过管理接口报告，沿用健康检查的轮询间隔和期限"
-        )]
-        std::thread::sleep(remaining.min(Duration::from_millis(200)));
     }
     if sha256_file(&installed)? != original {
         return Err("installed binary differs from the packaged binary".to_owned());
@@ -417,9 +341,11 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
     let tag = format!("v{version}");
     let core_path = format!("/releases/download/{tag}/{name}");
     let manifest_path = format!("/releases/download/{tag}/{MODULE_COMPAT}");
+    let catalog_path = "/releases";
+    let release_path = format!("{catalog_path}/tags/{tag}");
     let manifest = json!({
         "schema":1, "release_tag":tag, "assets":[],
-        "core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}]
+        "core_host_apis":[emp_modules::manifest::HOST_API_V3]
     })
     .to_string();
     let release = json!({
@@ -434,6 +360,7 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
         ]
     })
     .to_string();
+    let catalog = format!("[{release}]");
     let (events, observed) = mpsc::channel();
     let fixture_events = events.clone();
     let hooks = UpdateHooks::new(|| Ok(()), || {}, || Err(UpdateError("unexpected_handoff")))
@@ -446,12 +373,14 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
         })
         .with_module_preparation(|updater, version| {
             let target = updater.core_release(version)?;
-            let manifest = target.compatibility::<Value, Value>()?;
-            let failure = updater
-                .core_module(&target, &manifest, "decision", |_| false, |_| Ok(()))
-                .err()
-                .ok_or(UpdateError("unexpected_module_candidate"))?;
-            Err(updater.module_preparation_error(&format!("decision: {failure}")))
+            target.compatibility::<Value, Value>()?;
+            let release = updater
+                .migration_release::<Value>("decision", None, |_| true)
+                .map_err(|error| updater.module_preparation_error(&format!("decision: {error}")))?;
+            if release.is_some() {
+                return Err(UpdateError("unexpected_module_candidate"));
+            }
+            Err(updater.module_preparation_error("decision: package_missing"))
         });
     #[cfg(target_os = "linux")]
     let query_directory = temporary_directory("emp-smoke-query-")?;
@@ -466,7 +395,7 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
         installed.to_owned(),
         vec![],
         "0.0.0",
-        UpdateEndpoints::for_source(&base, format!("{base}/latest")),
+        UpdateEndpoints::for_source(&base, format!("{base}{catalog_path}")),
         false,
         hooks,
     )
@@ -474,7 +403,12 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
     let (stop, stopped) = mpsc::channel::<()>();
     let serve_release = move || -> Result<Option<String>> {
         let error = |error: std::io::Error| format!("release fixture: {error}");
-        for expected in ["/latest", &format!("/latest/tags/{tag}"), &manifest_path] {
+        for (expected, body) in [
+            (catalog_path, &catalog),
+            (&release_path, &release),
+            (&manifest_path, &manifest),
+            (catalog_path, &catalog),
+        ] {
             let (mut stream, _) = listener.accept().map_err(error)?;
             if stopped.try_recv().is_ok() {
                 return Ok(Some(expected.to_owned()));
@@ -497,11 +431,6 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
                     break;
                 }
             }
-            let body = if expected == manifest_path {
-                &manifest
-            } else {
-                &release
-            };
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

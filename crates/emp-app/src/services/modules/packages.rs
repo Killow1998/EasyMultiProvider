@@ -72,13 +72,6 @@ impl Install {
             })
     }
 
-    pub(super) fn selected_digest(&self) -> Option<&str> {
-        self.artifact
-            .as_ref()
-            .map(|artifact| artifact.digest.as_str())
-            .or_else(|| self.versions.get(crate::VERSION).map(String::as_str))
-    }
-
     pub(super) fn set_v3(&mut self, artifact: Artifact, serving: Option<Artifact>) {
         let slot = self.by_host_api.entry("3".into()).or_insert(Artifacts {
             artifact: None,
@@ -92,6 +85,10 @@ impl Install {
 
     pub(crate) fn has_v3(&self) -> bool {
         self.v3_candidates().next().is_some()
+    }
+
+    pub(super) fn legacy_only(&self) -> bool {
+        !self.has_v3() && (self.version(None).is_some() || self.previous.is_some())
     }
 
     pub(super) fn v3_candidates(&self) -> impl Iterator<Item = &Artifact> {

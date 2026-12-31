@@ -59,6 +59,10 @@ test('U05 本地 Release 新版本说明在检查失败后仍可重读，不执�
   await updateButton(page).click();
   await expect(dialog(page).getByRole('status').filter({ hasText: /Update failed while checking for a release/ }))
     .toContainText('HTTP 503');
+  await expect(dialog(page).locator('#update_version')).not.toContainText('→');
+  await expect(dialog(page).locator('#update_install')).toBeHidden();
+  await expect(dialog(page).locator('#update_release')).toBeVisible();
+  await expect(updateButton(page)).not.toHaveClass(/has-update/);
   await expect(dialog(page).getByText(release.notes.en, { exact: false })).toBeVisible();
   await dialog(page).getByRole('button', { name: 'Close', exact: true }).click();
   await page.getByRole('button', { name: '切换为简体中文', exact: true }).click();

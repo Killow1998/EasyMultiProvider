@@ -1,7 +1,7 @@
 use super::*;
 use crate::release::{
-    Compatibility, CoreRelease, MODULE_COMPAT, ModuleCompatibility, ModuleDownload, ModuleOffer,
-    ModuleQuery, ModuleRelease, Release, api3_asset, api3_channel, compatible_asset, module_assets,
+    CoreRelease, MODULE_COMPAT, ModuleCompatibility, ModuleDownload, ModuleOffer, ModuleQuery,
+    ModuleRelease, Release, api3_asset, api3_channel, compatible_asset, module_assets,
     module_version, select_asset,
 };
 use crate::worker::{MAX_PLAN_BYTES, Plan, ProcessIdentity};
@@ -96,10 +96,10 @@ impl UpdateManager {
             repair_api3: false,
         };
         Ok(self
-            .official_module_releases(&[query], None, false, compatible)
+            .official_module_releases(&[query], ModuleDownload::Install, compatible)
             .map_err(|error| error.to_string())?
             .pop()
-            .flatten()
+            .and_then(Result::ok)
             .map(|offer| offer.release))
     }
 
@@ -109,20 +109,11 @@ impl UpdateManager {
         action: ModuleDownload<'_>,
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
     ) -> Result<ModuleRelease> {
-        let (updates_only, revision) = match action {
-            ModuleDownload::Install => (false, None),
-            ModuleDownload::Update(revision) => (true, revision),
-        };
         let offer = self
-            .official_module_releases(
-                std::slice::from_ref(query),
-                revision,
-                updates_only,
-                compatible,
-            )?
+            .official_module_releases(std::slice::from_ref(query), action, compatible)?
             .pop()
-            .flatten();
-        if let Some(expected) = revision
+            .and_then(Result::ok);
+        if let ModuleDownload::Update(Some(expected)) = action
             && offer
                 .as_ref()
                 .is_none_or(|offer| offer.release.revision() != expected)
@@ -131,7 +122,9 @@ impl UpdateManager {
         }
         match (offer, action) {
             (Some(offer), _) => Ok(offer.release),
-            (None, ModuleDownload::Install) => Err(UpdateError("incompatible_module")),
+            (None, ModuleDownload::Install | ModuleDownload::CorePreflight) => {
+                Err(UpdateError("incompatible_module"))
+            }
             (None, ModuleDownload::Update(_)) => Err(UpdateError("package_missing")),
         }
     }
@@ -139,12 +132,18 @@ impl UpdateManager {
     pub fn official_module_releases<T: DeserializeOwned>(
         &self,
         queries: &[ModuleQuery],
-        revision: Option<&str>,
-        updates_only: bool,
+        action: ModuleDownload<'_>,
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
-    ) -> Result<Vec<Option<ModuleOffer>>> {
+    ) -> Result<Vec<Result<ModuleOffer>>> {
         use std::env::consts::{ARCH, OS};
-        let mut offers: Vec<_> = queries.iter().map(|_| None).collect();
+        let (updates_only, revision) = match action {
+            ModuleDownload::Install | ModuleDownload::CorePreflight => (false, None),
+            ModuleDownload::Update(revision) => (true, revision),
+        };
+        let mut offers: Vec<_> = queries
+            .iter()
+            .map(|_| Err(UpdateError("package_missing")))
+            .collect();
         let targets: Vec<_> = queries
             .iter()
             .enumerate()
@@ -171,6 +170,7 @@ impl UpdateManager {
             self.module_releases(
                 &channels,
                 revision,
+                matches!(action, ModuleDownload::CorePreflight),
                 |index, version| {
                     let query = &queries[targets[index].0];
                     let installed = query.api3_version.as_deref().and_then(module_version);
@@ -195,17 +195,15 @@ impl UpdateManager {
             fetch()?
         };
         for ((index, _, _), release) in targets.into_iter().zip(releases) {
-            if let Some(release) = release {
-                let query = &queries[index];
-                let current = query
-                    .api3_version
-                    .as_ref()
-                    .or(query.legacy_version.as_ref());
-                offers[index] = Some(ModuleOffer {
-                    current_version: current.cloned().unwrap_or_default(),
-                    release,
-                });
-            }
+            let query = &queries[index];
+            let current = query
+                .api3_version
+                .as_ref()
+                .or(query.legacy_version.as_ref());
+            offers[index] = release.map(|release| ModuleOffer {
+                current_version: current.cloned().unwrap_or_default(),
+                release,
+            });
         }
         Ok(offers)
     }
@@ -214,78 +212,32 @@ impl UpdateManager {
         &self,
         targets: &[(&str, &str)],
         api3_revision: Option<&str>,
+        preflight: bool,
         eligible: impl Fn(usize, &str) -> bool,
         compatible: impl Fn(usize, &ModuleCompatibility<T>) -> bool,
-    ) -> Result<Vec<Option<ModuleRelease>>> {
+    ) -> Result<Vec<Result<ModuleRelease>>> {
         let mut best: Vec<Option<ModuleRelease>> = targets.iter().map(|_| None).collect();
-        if best.is_empty() {
-            return Ok(best);
-        }
-        let mut url = Url::parse(&self.0.endpoints.release_api_url)
-            .map_err(|_| UpdateError("invalid_download_url"))?;
-        let query: Vec<_> = url
-            .query_pairs()
-            .into_owned()
-            .filter(|(key, _)| key != "page")
-            .collect();
-        let mut page = 1;
-        loop {
-            if self.0.stop_background.is_some() {
-                self.stage("check_release");
-            }
-            let response = self.get(
-                url.as_str(),
-                "application/vnd.github+json",
-                Duration::from_secs(25),
-                if self.0.stop_background.is_some() {
-                    "check_failed"
-                } else {
-                    "check_release"
-                },
-                RequestKind::Metadata(None),
-            )?;
-            if response.status() == reqwest::StatusCode::NOT_FOUND && page == 1 {
-                break;
-            }
-            if !response.status().is_success() {
-                if self.0.stop_background.is_some() {
-                    self.http_error(response.status().as_u16());
-                }
-                return Err(UpdateError("check_failed"));
-            }
-            let has_next = response
-                .headers()
-                .get(reqwest::header::LINK)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|links| {
-                    links
-                        .split(',')
-                        .any(|link| link.trim_end().ends_with("; rel=\"next\""))
-                });
-            let mut raw = Vec::new();
-            response
-                .take(MAX_RELEASE_BYTES as u64 + 1)
-                .read_to_end(&mut raw)
-                .map_err(|error| {
-                    if self.0.stop_background.is_some() {
-                        self.io_error("read_release", error)
-                    } else {
-                        error.into()
-                    }
-                })?;
-            if raw.len() > MAX_RELEASE_BYTES {
-                return Err(UpdateError("invalid_release"));
-            }
+        let mut incompatible = vec![false; targets.len()];
+        let mut pages = pages::ReleasePages::new(&self.0.endpoints, 1)?;
+        let read = if preflight {
+            ReleaseRead::CorePreflight
+        } else {
+            ReleaseRead::ModuleManifest
+        };
+        let mut next = || pages.read(self, Duration::from_secs(25), preflight, |_| None);
+        while let Some(page) = if preflight {
+            self.retry_network(&mut next)
+        } else {
+            next()
+        }? {
+            let page = page.content.ok_or(UpdateError("invalid_release"))?;
             module_assets(
-                &raw,
+                &page.bytes,
                 targets,
                 &self.0.endpoints,
                 &mut best,
                 &eligible,
                 |index, release, manifest| {
-                    let Some(manifest) = manifest else {
-                        return Ok(true);
-                    };
                     if api3_revision
                         .and_then(|revision| {
                             revision.rsplit_once(':').map(|(tag, _)| (tag, revision))
@@ -296,22 +248,32 @@ impl UpdateManager {
                     {
                         return Ok(true);
                     }
-                    Ok(self
-                        .compatibility_bytes(&manifest, ReleaseRead::ModuleManifest)?
+                    let Some(asset) = self
+                        .compatibility_bytes(&manifest, read)?
                         .and_then(|bytes| compatible_asset(&bytes, release))
-                        .is_some_and(|asset| compatible(index, &asset)))
+                    else {
+                        return Ok(false);
+                    };
+                    let accepted = compatible(index, &asset);
+                    incompatible[index] |= !accepted;
+                    Ok(accepted)
                 },
             )?;
-            if !has_next {
+            if !page.has_next {
                 break;
             }
-            page += 1;
-            url.query_pairs_mut()
-                .clear()
-                .extend_pairs(&query)
-                .append_pair("page", &page.to_string());
         }
-        Ok(best)
+        Ok(best
+            .into_iter()
+            .zip(incompatible)
+            .map(|(release, incompatible)| {
+                release.ok_or(UpdateError(if incompatible {
+                    "incompatible_module"
+                } else {
+                    "package_missing"
+                }))
+            })
+            .collect())
     }
 
     fn compatibility_bytes(&self, asset: &Asset, read: ReleaseRead) -> Result<Option<Vec<u8>>> {
@@ -423,41 +385,10 @@ impl UpdateManager {
         let manifest = self
             .compatibility_bytes(&asset, ReleaseRead::CorePreflight)?
             .ok_or(UpdateError("invalid_release"))?;
-        Ok(CoreRelease { release, manifest })
-    }
-
-    pub fn core_module<T, H, A>(
-        &self,
-        target: &CoreRelease,
-        manifest: &Compatibility<T, H>,
-        id: &str,
-        compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
-        probe: impl FnOnce(ModuleRelease) -> std::result::Result<A, String>,
-    ) -> std::result::Result<A, String> {
-        use std::env::consts::{ARCH, OS};
-        let mut records = manifest
-            .assets
-            .iter()
-            .filter(|asset| asset.id == id && asset.os == OS && asset.arch == ARCH);
-        let record = records.next().ok_or("package_missing")?;
-        if records.next().is_some() || !compatible(record) {
-            return Err("incompatible_module".into());
-        }
-        let asset = select_asset(
-            &target.release,
-            &api3_asset(id, OS, ARCH),
-            &self.0.endpoints,
-        )
-        .map_err(|error| error.0)?;
-        let release = ModuleRelease {
-            asset,
-            version: record.module_version.clone(),
-            notes: String::new(),
-        };
-        if !record.matches(&release) {
-            return Err("invalid_release".into());
-        }
-        probe(release)
+        Ok(CoreRelease {
+            tag: format!("v{version}"),
+            manifest,
+        })
     }
 
     pub fn download_module(
@@ -490,7 +421,7 @@ impl UpdateManager {
         let list = self
             .0
             .endpoints
-            .release_api_url
+            .release_list()
             .split('?')
             .next()
             .unwrap_or_default();

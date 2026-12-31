@@ -46,6 +46,7 @@ function updateErrorLabel(code) {
 function updateFailureAdvice(failure) {
   const codeAdvice = {
     checksum_mismatch:tr("transfers.the_package_does_not_match_the_release_possibly_because"),
+    release_too_large:tr("transfers.release_too_large"),
     invalid_release:tr("transfers.the_release_information_is_invalid_the_service_or_proxy"),
     invalid_package_size:tr("transfers.the_package_size_does_not_match_the_release_check"),
     version_mismatch:tr("transfers.the_package_version_does_not_match_the_release_check"),
@@ -99,7 +100,7 @@ function updateFailureLabel(info) {
 function renderUpdateHint(info) {
   latestUpdateInfo = info;
   const button = $('check_update');
-  const available = info.state === 'available' || (info.state === 'error' && info.latest_version && info.latest_version !== info.current_version);
+  const available = info.state === 'available';
   button?.classList.toggle('has-update', Boolean(available));
   if (button) {
     button.title = available ? tr("transfers.update_available_v", {latestVersion:info.latest_version}) : t('check_update');
@@ -141,14 +142,15 @@ function renderUpdate(info) {
   };
   $('update_status').textContent = labels[info.state] || labels.idle;
   if (['checking','downloading'].includes(info.state) && info.retry_count > 0) $('update_status').textContent += tr("transfers.retrying_automatically", {retryCount:info.retry_count, retryLimit:info.retry_limit});
-  $('update_version').textContent = info.latest_version && info.latest_version !== info.current_version
+  const hasTarget = info.state === 'available' || (pendingStates.includes(info.state) && info.state !== 'checking');
+  $('update_version').textContent = hasTarget && info.latest_version && info.latest_version !== info.current_version
     ? `v${info.current_version} → v${info.latest_version}`
     : tr("transfers.current_version_v", {currentVersion:info.current_version});
   const notes=$('update_notes');
   if(notes)showNotes(notes, releaseHistoryText(info,getLanguage(),tr) || tr(!info.latest_version && ['idle','checking'].includes(info.state) ? "transfers.loading_release_notes" : "transfers.english_release_notes_were_not_provided_see_the_official"));
   renderDownloadProgress($('update_progress'), active, tr);
   const install = $('update_install'); install.disabled=isPreview();if(isPreview())install.title=tr("transfers.preview_only_install_from_the_main_page"); install.hidden = info.state !== 'available' || !info.supported;
-  const release = $('update_release'); release.hidden = !info.latest_version && info.manual_update !== 'linux_system_migration';
+  const release = $('update_release'); release.hidden = !info.latest_version && info.state !== 'error' && info.manual_update !== 'linux_system_migration';
   const commands = $('update_commands'); commands.hidden = info.manual_update !== 'linux_system_migration';
   const manual = $('update_manual'); manual.hidden = info.manual_update !== 'linux_system_migration';
   if (info.state === 'available' && !info.supported) $('update_status').textContent += tr("transfers.launch_the_packaged_emp_app_to_update");

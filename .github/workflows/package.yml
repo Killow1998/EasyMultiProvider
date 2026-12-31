@@ -68,7 +68,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@c655e6902480079b4f4726174674b33218ce239c # 1.93.1
@@ -95,30 +94,23 @@ jobs:
       - name: Build and smoke-test native package
         if: matrix.lane == 'core'
         env:
-          EMP_FROZEN_API2_RELEASE: v0.16.7
           EMP_FEEDBACK_URL: https://emp-feedback.pages.dev
           EMP_FEEDBACK_RECIPIENT: age1crsjm0xxezdnzzurhm06jxex82ggxpt7yfkrhjp9duu2ve2hv9eq3mt8ps
         run: cargo +1.93.1 xtask package
 
       - name: Build and probe the standalone Team server
-        if: startsWith(env.RELEASE_TAG, 'empt-server-v')
+        if: matrix.lane == 'standalone' && startsWith(env.RELEASE_TAG, 'empt-server-v')
         run: cargo +1.93.1 xtask package-server --output artifacts
 
-      - name: Build and probe API3 modules
-        if: matrix.lane != 'checks' && !startsWith(env.RELEASE_TAG, 'empt-server-v')
+      - name: Build and probe the standalone API3 module
+        if: matrix.lane == 'standalone' && startsWith(env.RELEASE_TAG, 'emp-mod-')
         shell: bash
         run: |
-          modules=(decision gateway aggregate team aero)
-          if [[ "$RELEASE_TAG" == emp-mod-* ]]; then
-            if [[ ! "$RELEASE_TAG" =~ ^emp-mod-(decision|gateway|aggregate|team|aero)-api3-v ]]; then
-              echo "Invalid API3 module tag $RELEASE_TAG" >&2
-              exit 1
-            fi
-            modules=("${BASH_REMATCH[1]}")
+          if [[ ! "$RELEASE_TAG" =~ ^emp-mod-(decision|gateway|aggregate|team|aero)-api3-v ]]; then
+            echo "Invalid API3 module tag $RELEASE_TAG" >&2
+            exit 1
           fi
-          for id in "${modules[@]}"; do
-            cargo +1.93.1 xtask package-module "$id" --host-api 3 --output artifacts
-          done
+          cargo +1.93.1 xtask package-module "${BASH_REMATCH[1]}" --host-api 3 --output artifacts
 
       - name: Verify native TLS validation and trusted roots
         if: matrix.lane == 'checks'

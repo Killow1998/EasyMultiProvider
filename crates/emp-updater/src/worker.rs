@@ -45,6 +45,12 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub module_preparation: Option<ModulePreparation>,
 }
+fn restart_console_visible(args: &[String]) -> bool {
+    let desktop = args.first().is_some_and(|command| command == "serve")
+        && args.last().is_some_and(|option| option == "--open-browser")
+        && !args.iter().any(|option| option == "--shared");
+    !desktop
+}
 fn load(path: &Path) -> Result<Plan> {
     if path.is_symlink() || fs::metadata(path)?.len() > MAX_PLAN_BYTES as u64 {
         return Err(UpdateError("invalid_update_plan"));
@@ -200,6 +206,7 @@ pub fn run(plan_path: &Path) -> Result<u8> {
     } else {
         plan.target.join(&plan.relative_binary)
     };
+    let show_console = restart_console_visible(&plan.args);
     let mut child = None;
     let mut exit_code = None;
     let install = (|| -> Result<()> {
@@ -214,7 +221,7 @@ pub fn run(plan_path: &Path) -> Result<u8> {
                 "EMP_UPDATE_READY",
                 job.join("ready.json").to_string_lossy().into_owned(),
             )],
-            true,
+            show_console,
         )?);
         phase(job, "waiting_for_startup");
         let deadline = Instant::now() + UPDATE_READY_WAIT.get();
@@ -287,7 +294,7 @@ pub fn run(plan_path: &Path) -> Result<u8> {
             &binary,
             &plan.args,
             &[("EMP_UPDATE_RESULT", "rolled_back".into())],
-            true,
+            show_console,
         )?;
         phase(job, "rolled_back");
         touch(&job.join("rolled-back"))?;
@@ -434,6 +441,32 @@ mod tests {
         args: Vec<String>,
         version: String,
         nonce: String,
+    }
+
+    #[test]
+    fn update_restarts_only_request_a_console_for_foreground_commands() {
+        let base = [
+            "serve",
+            "--config",
+            "config.json",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "4200",
+        ];
+        for (options, expected) in [
+            (&[][..], true),
+            (&["--open-browser"][..], false),
+            (&["--shared"][..], true),
+            (&["--shared", "--open-browser"][..], true),
+        ] {
+            let args = base
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(restart_console_visible(&args), expected, "{options:?}");
+        }
     }
 
     #[test]

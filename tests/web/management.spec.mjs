@@ -386,6 +386,27 @@ test('SYNC16c CPA quota and history stay separate when the same connection chang
   }
 });
 
+test('CPA quota renders even when the former presentation script is unavailable', async ({ page, emp, upstream }) => {
+  const id = 'codex-quota';
+  const name = 'OpenAI quota fixture';
+  upstream.poolQuota = {provider:'codex', scope:'shared_pool', accounts:[{
+    id:'fixture', enabled:true, stale:false, status:'ok',
+    windows:{five_hour:{remaining_percent:64, resets_at:new Date(Date.now() + 3_600_000).toISOString()}},
+  }]};
+  await emp.login(page);
+  const config = await emp.config();
+  await emp.json('/api/config', {...config, providers:[{
+    id, name, base_url:upstream.url+'/v1', cpa:'codex', protocol:'responses',
+    auth_mode:'api_key', api_key:'synthetic-fixture',
+  }]});
+  const result = await emp.json('/api/providers/'+id+'/quota', {force:true});
+  expect(result.observation.quota.rate_limits_by_limit_id.codex.primary.used_percent).toBe(36);
+
+  await page.route(url => url.pathname === '/assets/presentation.js', route => route.abort('failed'));
+  await page.goto(emp.baseURL);
+  await expect(serviceCard(page,name).locator('.service-quota')).toContainText('64%');
+});
+
 test('CPA quota preserves historical readings and independent authorization and rate-limit states', async ({ page, emp, upstream }, testInfo) => {
   const id = 'claude-quota';
   const path = '/api/providers/' + id + '/quota';

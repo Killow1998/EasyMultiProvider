@@ -1,6 +1,7 @@
 mod catalog;
 pub(super) mod diagnostics;
 mod operations;
+mod pages;
 mod rejections;
 mod retry;
 mod trace;

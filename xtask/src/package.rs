@@ -120,8 +120,6 @@ pub(crate) fn artifacts(root: &Path) -> PathBuf {
 
 fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
     let target = Target::current()?;
-    let freeze = crate::release::FrozenApi2::read(root)?;
-    let source = frozen_source(root, &freeze.commit)?;
     let build_root = root.join("build/standalone").join(target.identity());
     let artifacts = artifacts(root);
     if build_root.exists() {
@@ -159,10 +157,6 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
     } else {
         None
     };
-    let build_targets = build_root.join("target");
-    fs::create_dir(&build_targets).map_err(|error| error.to_string())?;
-    let frozen_target = tempfile::tempdir_in(build_targets).map_err(|error| error.to_string())?;
-    let modules = build_frozen_modules(source.path(), frozen_target.path(), &artifacts, &freeze)?;
     let executable = build_binary(root, target, resource.as_deref())?;
     if target.os == Os::Windows {
         windows::validate_executable(&executable, VERSION)?;
@@ -205,7 +199,6 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
         )?;
         outputs.push(dmg);
     }
-    outputs.extend(modules);
     let mut checksums = Vec::new();
     for artifact in &outputs {
         checksums.push(write_checksum(artifact)?);
@@ -225,7 +218,7 @@ pub fn run_server(args: &[String]) -> Result {
     cargo
         .current_dir(&root)
         .args(["build", "--locked", "--release", "-p", "empt-server"]);
-    append_package_path_remaps(&mut cargo, &root, None)?;
+    append_package_path_remaps(&mut cargo, &root)?;
     run_command(&mut cargo)?;
     let binary =
         release_directory(&root).join(format!("empt-server{}", std::env::consts::EXE_SUFFIX));
@@ -277,7 +270,7 @@ pub fn run_module(args: &[String]) -> Result {
         .ok_or_else(usage)?;
     let root = project_root();
     fs::create_dir_all(&output).map_err(|error| format!("create {}: {error}", output.display()))?;
-    let asset = crate::physical(&build_modules(&root, &output, &[module])?.remove(0))?;
+    let asset = crate::physical(&build_module(&root, &output, module)?)?;
     println!(
         "{}",
         serde_json::json!({
@@ -290,7 +283,7 @@ pub fn run_module(args: &[String]) -> Result {
 }
 
 pub(crate) fn build_aero_api3(output: &Path) -> Result<PathBuf> {
-    Ok(build_modules(&project_root(), output, &[Module::Aero])?.remove(0))
+    build_module(&project_root(), output, Module::Aero)
 }
 
 type PackageProbe = (ModuleManifest, Capabilities);
@@ -635,149 +628,42 @@ fn wait_for_api3_shutdown(
     })
 }
 
-/// Builds official modules. `frozen_core` selects the byte-frozen API2 build
-/// that ships beside a Core release; otherwise the API3 crates are built.
-fn module_build_command(
-    root: &Path,
-    modules: &[Module],
-    frozen_core: Option<&str>,
-    target: Option<&Path>,
-) -> Result<(Command, &'static str)> {
-    let mut command = if frozen_core.is_some() {
-        let mut cargo = Command::new("cargo");
-        cargo.env_remove("RUSTUP_TOOLCHAIN");
-        cargo
-    } else {
-        Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-    };
+fn build_module(root: &Path, artifacts: &Path, module: Module) -> Result<PathBuf> {
+    let crate_name = format!("emp-mod-{}-api3", module.id());
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command
         .current_dir(root)
-        .args(["build", "--locked", "--release", "--bins"]);
-    let suffix = if frozen_core.is_some() { "" } else { "-api3" };
-    for module in modules {
-        command
-            .arg("-p")
-            .arg(format!("emp-mod-{}{suffix}", module.id()));
-    }
-    match frozen_core {
-        Some(version) => command.env("EMP_LEGACY_CORE_VERSION", version),
-        None => command.env_remove("EMP_LEGACY_CORE_VERSION"),
-    };
-    if let Some(path) = target {
-        command.env("CARGO_TARGET_DIR", path);
-    }
-    append_package_path_remaps(&mut command, root, target)?;
-    Ok((command, suffix))
-}
-
-fn build_modules(root: &Path, artifacts: &Path, modules: &[Module]) -> Result<Vec<PathBuf>> {
-    let (mut command, suffix) = module_build_command(root, modules, None, None)?;
-    command.stdout(Stdio::from(io::stderr()));
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--bins",
+            "-p",
+            &crate_name,
+        ])
+        .stdout(Stdio::from(io::stderr()));
+    append_package_path_remaps(&mut command, root)?;
     run_command(&mut command)?;
-    let target = release_directory(root);
-    modules
-        .iter()
-        .map(|module| {
-            let binary = target.join(format!(
-                "empmod-{}{suffix}{}",
-                module.id(),
-                std::env::consts::EXE_SUFFIX
-            ));
-            let crate_root = root.join(format!("crates/emp-mod-{}{suffix}", module.id()));
-            let version = crate::release::api3_version(root, *module)?;
-            package_api3(
-                artifacts,
-                *module,
-                |stage| {
-                    let staged = stage.join(format!(
-                        "empmod-{}{suffix}{}",
-                        module.id(),
-                        std::env::consts::EXE_SUFFIX
-                    ));
-                    copy(&binary, &staged)?;
-                    make_executable(&staged)?;
-                    Ok(staged)
-                },
-                |staged| {
-                    probe_rust_api3(*module, &crate_root, &version, Command::new(staged), staged)
-                },
-            )
-        })
-        .collect()
-}
 
-fn frozen_source(root: &Path, commit: &str) -> Result<tempfile::TempDir> {
-    let snapshot = crate::temporary_directory("emp-api2-source-")?;
-    let archive = Command::new("git")
-        .current_dir(root)
-        .args(["archive", "--format=tar", &format!("{commit}^{{commit}}")])
-        .output()
-        .map_err(|error| format!("git archive API2 frozen commit {commit}: {error}"))?;
-    if !archive.status.success() {
-        return Err(format!(
-            "cannot archive API2 frozen commit {commit}: {}",
-            String::from_utf8_lossy(&archive.stderr).trim()
-        ));
-    }
-    tar::Archive::new(archive.stdout.as_slice())
-        .unpack(snapshot.path())
-        .map_err(|error| format!("extract API2 frozen commit {commit}: {error}"))?;
-    Ok(snapshot)
-}
-
-fn build_frozen_modules(
-    root: &Path,
-    target: &Path,
-    artifacts: &Path,
-    freeze: &crate::release::FrozenApi2,
-) -> Result<Vec<PathBuf>> {
-    let version_at = |path: PathBuf, key| {
-        let source =
-            fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        crate::check::modules::version(&source, key)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{}: missing {key}", path.display()))
-    };
-    let core = version_at(root.join("Cargo.toml"), "workspace.version")?;
-    let release = std::env::var("EMP_FROZEN_API2_RELEASE").ok();
-    if release.is_none() {
-        let (mut command, _) =
-            module_build_command(root, &crate::api2::STANDARD, Some(&core), Some(target))?;
-        run_command(&mut command)?;
-    }
-    let mut verified = Vec::new();
-    for module in crate::api2::STANDARD {
-        let name = module.id();
-        let binary = match &release {
-            Some(tag) => freeze.fetch(tag, module, target)?,
-            None => target
-                .join("release")
-                .join(format!("empmod-{name}{}", std::env::consts::EXE_SUFFIX)),
-        };
-        let asset = artifacts.join(crate::api2::asset(module));
-        copy(&binary, &asset)?;
-        make_executable(&asset)?;
-        let (hello, version) = crate::api2::probe(&asset, module)?;
-        let expected = version_at(
-            root.join(format!("crates/emp-mod-{name}/Cargo.toml")),
-            "version",
-        )?;
-        if hello != core || version != expected.replace(".0-beta", "-beta") {
-            return Err(format!(
-                "Unexpected API2 {name} versions: Hello.version={hello}, module_version={version}; expected {core}, {expected}"
-            ));
-        }
-        println!(
-            "{} Hello.version={hello} module_version={version} size={} sha256={}",
-            crate::api2::asset(module),
-            fs::metadata(&asset)
-                .map_err(|error| error.to_string())?
-                .len(),
-            crate::sha256_file(&asset)?
-        );
-        verified.push(asset);
-    }
-    Ok(verified)
+    let filename = format!(
+        "empmod-{}-api3{}",
+        module.id(),
+        std::env::consts::EXE_SUFFIX
+    );
+    let binary = release_directory(root).join(&filename);
+    let crate_root = root.join("crates").join(crate_name);
+    let version = crate::release::api3_version(root, module)?;
+    package_api3(
+        artifacts,
+        module,
+        |stage| {
+            let staged = stage.join(filename);
+            copy(&binary, &staged)?;
+            make_executable(&staged)?;
+            Ok(staged)
+        },
+        |staged| probe_rust_api3(module, &crate_root, &version, Command::new(staged), staged),
+    )
 }
 
 fn build_binary(root: &Path, target: Target, resource: Option<&Path>) -> Result<PathBuf> {
@@ -814,7 +700,7 @@ fn build_binary(root: &Path, target: Target, resource: Option<&Path>) -> Result<
             .env("EMP_PACKAGE_RESOURCE", resource)
             .env("EMP_REQUIRE_WINDOWS_RESOURCES", "1");
     }
-    append_package_path_remaps(&mut command, root, None)?;
+    append_package_path_remaps(&mut command, root)?;
     run_command(&mut command)?;
     let target_root = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -829,8 +715,8 @@ fn build_binary(root: &Path, target: Target, resource: Option<&Path>) -> Result<
     Ok(executable)
 }
 
-fn append_package_path_remaps(command: &mut Command, root: &Path, target: Option<&Path>) -> Result {
-    let mut package_flags = package_path_remap_flags(root, target)?;
+fn append_package_path_remaps(command: &mut Command, root: &Path) -> Result {
+    let mut package_flags = package_path_remap_flags(root)?;
     package_flags.extend(reproducible_link_flags(cfg!(windows)));
     let rustflags = merge_rustflags(
         std::env::var_os("CARGO_ENCODED_RUSTFLAGS").as_deref(),
@@ -848,7 +734,7 @@ fn reproducible_link_flags(windows_packages_link_with_msvc: bool) -> Vec<String>
         .collect()
 }
 
-fn package_path_remap_flags(root: &Path, target: Option<&Path>) -> Result<Vec<String>> {
+fn package_path_remap_flags(root: &Path) -> Result<Vec<String>> {
     let workspace = crate::physical(root)?;
     let home = user_home_directory();
     let cargo_home = std::env::var_os("CARGO_HOME")
@@ -857,9 +743,8 @@ fn package_path_remap_flags(root: &Path, target: Option<&Path>) -> Result<Vec<St
     let rustup_home = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|path| path.join(".rustup")));
-    let target_dir = target
-        .map(Path::to_owned)
-        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from))
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
         .unwrap_or_else(|| workspace.join("target"));
     let roots = [
         (Some(workspace.clone()), "/workspace"),
@@ -1579,31 +1464,6 @@ mod tests {
         .map(drop)
     }
 
-    #[test]
-    fn frozen_package_reports_missing_input_invalid_sha_and_missing_commit() {
-        let fixture = emp_test_support::fixture_dir().unwrap();
-        let root = fixture.path();
-        let input = root.join("packaging/api2-freeze.json");
-        let missing = build(root, true).unwrap_err();
-        fs::create_dir(input.parent().unwrap()).unwrap();
-        let mut config: serde_json::Value =
-            serde_json::from_str(include_str!("../../packaging/api2-freeze.json")).unwrap();
-        config["commit"] = "123abcd".into();
-        fs::write(&input, config.to_string()).unwrap();
-        let invalid = build(root, true).unwrap_err();
-
-        config["commit"] = "0".repeat(40).into();
-        fs::write(&input, config.to_string()).unwrap();
-        crate::run_command(Command::new("git").current_dir(root).arg("init")).unwrap();
-        let unknown = build(root, true).unwrap_err();
-        assert!(
-            missing.contains("api2-freeze.json")
-                && invalid.contains("40-character Git commit SHA")
-                && unknown.contains("cannot archive API2 frozen commit"),
-            "missing: {missing}; invalid: {invalid}; unknown: {unknown}"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn rust_package_probe_requires_the_exact_crlf_build_input() {
@@ -2258,7 +2118,7 @@ echo created"#,
 
     #[test]
     fn package_path_remaps_use_generic_workspace_prefixes() {
-        let flags = package_path_remap_flags(&crate::project_root(), None).unwrap();
+        let flags = package_path_remap_flags(&crate::project_root()).unwrap();
         assert!(flags.iter().any(|flag| flag.ends_with("=/workspace")));
         assert!(
             flags

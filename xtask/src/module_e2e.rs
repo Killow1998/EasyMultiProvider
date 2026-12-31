@@ -240,9 +240,7 @@ fn build_aero(output: &Path, api3: Option<&str>) -> Result<AeroAsset> {
 
 fn cargo(root: &Path) -> Command {
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    command
-        .current_dir(root)
-        .env_remove("EMP_LEGACY_CORE_VERSION");
+    command.current_dir(root);
     command
 }
 
