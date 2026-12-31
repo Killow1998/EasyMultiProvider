@@ -28,7 +28,7 @@ fn scoped_reasoning_stays_with_retained_turns_but_is_not_summarized() {
             matches: |item| item["type"] == "reasoning" && item["encrypted_content"].is_string(),
             keep_in_tail: true,
         }),
-        |_| true,
+        |_, _| true,
         |summary| {
             assert!(!summary.to_string().contains("scoped-"));
             Ok("checkpoint".into())
@@ -226,7 +226,7 @@ fn interrupted_compaction_reuses_only_successful_batches() {
             Some((&cache, &["thread", "route", "model"])),
             &mut stats,
             None,
-            |_| false,
+            |_, _| false,
             |request| {
                 assert!(!successful.contains(request));
                 let prompt =
@@ -283,7 +283,7 @@ fn shared_prefix_is_reused_and_extended_without_mixing_branch_history() {
             Some((&cache, &["parent", route])),
             &mut SummaryStats::default(),
             None,
-            |_| true,
+            |_, _| true,
             |body| {
                 calls.push(body.to_string());
                 Ok(answer.to_owned())

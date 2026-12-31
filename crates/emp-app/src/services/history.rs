@@ -193,7 +193,18 @@ pub(crate) fn prepare_destination_context(
             matches: emp_protocol::is_deepseek_reasoning_state,
             keep_in_tail: emp_router::preserves_deepseek_reasoning(&candidate),
         }),
-        |request| assess(request, budget).is_ok_and(|assessment| !assessment.blocked()),
+        |request, summary_reserve| {
+            assess(request, budget).is_ok_and(|assessment| {
+                !assessment.blocked()
+                    && (summary_reserve == 0
+                        || assessment
+                            .input_estimate
+                            .zip(assessment.safe_input_limit)
+                            .is_some_and(|(input, limit)| {
+                                input.saturating_add(summary_reserve) <= limit
+                            }))
+            })
+        },
         |summary_body| {
             let (ids, request_id) = match (projection_ids(), crate::util::random_hex(8)) {
                 (Ok(ids), Ok(request_id)) => (ids, request_id),

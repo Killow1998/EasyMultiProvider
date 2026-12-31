@@ -305,3 +305,90 @@ fn deepseek_budget_and_calibration_count_only_restored_reasoning() {
         }
     }
 }
+
+#[test]
+fn deepseek_compacts_completed_turns_with_oversized_restored_reasoning() {
+    for protocol in ["chat_completions", "responses"] {
+        let upstream = Upstream::start();
+        let workspace = Workspace::new();
+        workspace.write_config(json!({
+            "providers":[{"id":"deepseek","protocol":protocol,"base_url":upstream.base_url(),"api_key":PROVIDER_KEY}],
+            "models":[{"id":"deepseek/model","provider":"deepseek","upstream_id":"deepseek-v4-pro",
+                "enabled":true,"context_window":8192,"output_limit":256,
+                "capability_sources":{"context_window":{"source":"manual","confidence":1.0}}}]
+        }));
+        let emp = workspace.start();
+        let send = |input: &[Value], session| {
+            emp.responses(&json!({
+                "model":"deepseek/model","input":input,"stream":false,"max_output_tokens":256,
+                "metadata":{"session_id":session}
+            }))
+        };
+        let reply = |id: &str, text: &str, thought: Option<&str>| {
+            let wire = if protocol == "chat_completions" {
+                json!({"choices":[{"message":{"content":text,"reasoning_content":thought},"finish_reason":"stop"}]})
+            } else {
+                let mut output = Vec::new();
+                if let Some(thought) = thought {
+                    output.push(json!({"type":"reasoning","id":format!("rs_{id}"),
+                        "content":[{"type":"reasoning_text","text":thought}]}));
+                }
+                output.push(
+                    json!({"type":"message","id":format!("msg_{id}"),"role":"assistant",
+                    "content":[{"type":"output_text","text":text}]}),
+                );
+                json!({"status":"completed","output":output})
+            };
+            upstream.reply_json(&wire);
+        };
+        let thought = SYNTHETIC_REASONING.repeat(1800);
+        let mut history = vec![
+            json!({"role":"user","content":"Earlier background."}),
+            json!({"role":"user","content":"Completed question."}),
+        ];
+        reply("completed", "Small visible answer.", Some(&thought));
+        let first = send(&history, "same-session");
+        assert_eq!(first.status, 200, "{protocol}: {}", first.text());
+        upstream.next_request();
+        let output = first.json()["output"].as_array().unwrap().clone();
+        assert!(output.iter().any(emp_protocol::is_deepseek_reasoning_state));
+        history.extend(output);
+        let recent = json!({"role":"user","content":"Recent turn."});
+        reply("recent", "Recent answer.", Some(&thought));
+        let different = send(std::slice::from_ref(&recent), "other-session");
+        assert_eq!(different.status, 200, "{protocol}: {}", different.text());
+        upstream.next_request();
+        let output = different.json()["output"].as_array().unwrap().clone();
+        assert!(output.iter().any(emp_protocol::is_deepseek_reasoning_state));
+        history.push(recent);
+        history.extend(output);
+        history.extend([
+            json!({"role":"user","content":"Current question."}),
+            json!({"type":"function_call","name":"lookup","call_id":"call_current","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"call_current","output":"Current tool result."}),
+        ]);
+        reply("result", "Fixture checkpoint or answer.", None);
+        let foreign = send(&history, "foreign-session");
+        assert_eq!(foreign.status, 200, "{protocol}: {}", foreign.text());
+        let wire = upstream.next_request().body.unwrap().to_string();
+        assert!(wire.contains("Small visible answer."));
+        assert!(!wire.contains(SYNTHETIC_REASONING));
+        upstream.assert_no_request();
+
+        let same = send(&history, "same-session");
+        assert_eq!(same.status, 200, "{protocol}: {}", same.text());
+        let summary = upstream.next_request().body.unwrap().to_string();
+        assert!(summary.contains("Small visible answer."));
+        assert!(!summary.contains("Current question."));
+        assert!(!summary.contains(SYNTHETIC_REASONING));
+        let answer = upstream.next_request().body.unwrap().to_string();
+        assert!(answer.contains("Fixture checkpoint or answer."));
+        assert!(answer.contains("Recent answer."));
+        assert!(answer.contains("Current question."));
+        assert_eq!(answer.matches("call_current").count(), 2, "{protocol}");
+        assert!(answer.contains("Current tool result."));
+        assert!(!answer.contains("Small visible answer."));
+        assert!(!answer.contains(SYNTHETIC_REASONING));
+        upstream.assert_no_request();
+    }
+}

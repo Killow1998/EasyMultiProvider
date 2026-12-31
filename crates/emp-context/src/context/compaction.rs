@@ -52,7 +52,7 @@ where
         None,
         &mut SummaryStats::default(),
         None,
-        |_| true,
+        |_, _| true,
         summarize,
     )
 }
@@ -68,7 +68,7 @@ pub fn compact_with_cache<F>(
     cache: Option<(&SummaryCache, &[&str])>,
     stats: &mut SummaryStats,
     scoped_state: Option<ScopedState>,
-    fits_destination: impl Fn(&Value) -> bool,
+    fits_destination: impl Fn(&Value, u64) -> bool,
     mut summarize: F,
 ) -> Result<Value, &'static str>
 where
@@ -130,7 +130,7 @@ where
         estimate_excluding(&base, "responses", exclude_scoped_state)
             .ok_or("compaction_unit_too_large")?,
     );
-    if available == 0 {
+    if available == 0 || keep_scoped_state.is_some() && !fits_destination(&base, 0) {
         return Err("compaction_unit_too_large");
     }
     let cut = units::include_scoped_state_prefix(
@@ -185,7 +185,7 @@ where
         stats.prefix_hit = true;
         let remaining = units.split_off(covered);
         let resumed = final_body(&projected, &summary, &remaining, &active, &suffix);
-        if fits_budget(&resumed) && fits_destination(&resumed) {
+        if fits_budget(&resumed) && fits_destination(&resumed, 0) {
             return Ok(resumed);
         }
         keep_limit = keep_limit.min(remaining.len());
@@ -202,6 +202,25 @@ where
         }
         remaining -= tokens;
         kept += 1;
+    }
+    if keep_scoped_state.is_some() && kept > 0 {
+        let fits_tail = |count| {
+            let tail = &units[units.len() - count..];
+            let request = final_body(&projected, "", tail, &active, &suffix);
+            fits_destination(&request, output_limit.unwrap_or_default())
+        };
+        if !fits_tail(kept) {
+            kept -= 1;
+            let mut fitting = 0;
+            while fitting < kept {
+                let count = fitting + (kept - fitting).div_ceil(2);
+                if fits_tail(count) {
+                    fitting = count;
+                } else {
+                    kept = count - 1;
+                }
+            }
+        }
     }
     let (mapped, retained) = units.split_at(units.len() - kept);
     let prefix = prefixes.as_ref().and_then(|(cache, keys)| {
@@ -223,7 +242,7 @@ where
         stats,
         |joined| {
             let request = final_body(&projected, joined, retained, &active, &suffix);
-            fits_budget(&request) && fits_destination(&request)
+            fits_budget(&request) && fits_destination(&request, 0)
         },
         &mut summarize,
     )?;
