@@ -89,7 +89,6 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
         "/assets/session-bills.js" => include_bytes!("../web/session-bills.js"),
         "/assets/usage-data.js" => include_bytes!("../web/usage-data.js"),
         "/assets/presentation.css" => include_bytes!("../web/presentation.css"),
-        "/assets/presentation.js" => include_bytes!("../web/presentation.js"),
         _ => return None,
     };
     let content_type = if path.ends_with(".css") {

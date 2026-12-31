@@ -78,6 +78,7 @@ registerUiCopy({
   "transfers.the_new_version_could_not_start_the_previous_version": ["新版本未能启动，已恢复旧版本。","The new version could not start. The previous version has been restored."],
   "transfers.the_update_did_not_finish_check_again_later_if": ["更新未完成。请稍后重新检查更新；如果仍然失败，可从官方发布页下载安装包。","The update did not finish. Check again later; if it still fails, download the installer from the official release page."],
   "transfers.the_package_does_not_match_the_release_possibly_because": ["安装包内容与发布信息不符，可能下载损坏。请重新下载；若仍失败，请检查代理或网络缓存。","The package does not match the release, possibly because the download was corrupted. Download again; if it persists, check your proxy or network cache."],
+  "transfers.release_too_large": ["版本信息过大，无法自动检查。请前往 GitHub 发布页下载对应系统的安装包。","Release information is too large to check automatically. Download the package for your system from GitHub Releases."],
   "transfers.the_release_information_is_invalid_the_service_or_proxy": ["收到的版本信息格式不正确，可能下载服务或代理返回了其他页面。请检查网络后重新检查更新。","The release information is invalid; the service or proxy may have returned a different page. Check the network and check for updates again."],
   "transfers.the_package_size_does_not_match_the_release_check": ["安装包大小不符合发布信息。请重新检查更新并下载官方安装包。","The package size does not match the release. Check for updates again and download the official installer."],
   "transfers.the_package_version_does_not_match_the_release_check": ["安装包中的版本与发布信息不符。请重新检查更新并下载官方安装包。","The package version does not match the release. Check for updates again and download the official installer."],

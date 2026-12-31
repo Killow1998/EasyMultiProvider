@@ -113,10 +113,10 @@ function createStorage({api, openModal, $, esc, tr, copyText, notice, language})
     </div>`;
   }
 
-  function open(back) {
+  function open(back, title) {
     let expanded = false;
     const reopen = () => {
-      openModal(tr('storage.title'), `<div class="storage-view" data-storage-view>
+      openModal(tr(title), `<div class="storage-view" data-storage-view>
         <div class="storage-overview">
           <div class="storage-overview-head">
             <div><h3>${tr('storage.total')}</h3><strong data-storage-total aria-live="polite">—</strong></div>
