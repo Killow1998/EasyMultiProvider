@@ -7,8 +7,8 @@ browser never downloads or executes release code itself.
 Release metadata and its ETag are cached in `state/update-release.json` beside
 the configuration. Opening the dialog shows the last good notes immediately,
 including after EMP restarts, while a background conditional request checks the
-official source. A `304 Not Modified` response reuses the cached body; changed
-notes replace it even when the version number stays the same. A failed check
+official source. A `304 Not Modified` response for the latest release reuses
+its cached body; changed notes replace it even when the version stays the same. A failed check
 keeps the notes readable. The first successful fetch still needs network access.
 Cache entries are bounded, tied to their source and validated on load; invalid
 files are ignored. Cached metadata alone never enables installation after restart:
@@ -20,16 +20,19 @@ visible range without another download. Drafts and previews are excluded. Flat
 bullet lists are grouped as improvements and fixes with their source versions;
 structured notes and migration instructions retain their original layout. Both
 languages use the maintained release text, rendered as text rather than HTML.
-Older pages are read only when needed, up to five 100-entry pages and a 4 MiB
-cache bound. A full page containing only previews does not end pagination. The
+When already on the latest release, the updater only checks the latest endpoint.
+For a cross-version update it checks index pages as far as the installed version,
+subject to a five-page limit and a 4 MiB cache bound. Each page with an ETag is
+checked conditionally, independently of the latest release. Edited notes replace
+the old text for that version and are saved for the next restart. A full page
+containing only previews does not end pagination. The
 serialized cache is also checked before writing: oversized metadata leaves the
 last durable cache intact while its valid network result remains usable. Failed
-cache writes also preserve the successful network result. The first release-index
-page owns the ETag; its 304 response retains completed history. Missing older
-notes link to the release history and never prevent an otherwise valid
-update. A later check can complete a partial cache even when
-the first page returns 304. Old single-release caches remain readable; their ETag
-is not reused against the new index endpoint.
+cache writes also preserve the successful network result. Failed history checks
+keep the last good notes. Missing older notes link to the release history and never
+prevent an otherwise valid update. A later check can complete a partial cache
+even when the latest release returns 304. Old single-release caches remain
+readable; validators are only reused for the same endpoint.
 
 When a different release is available, the update dialog shows the current and
 target versions together (`v0.13.4 → v0.13.5`). Update and rollback launches reuse

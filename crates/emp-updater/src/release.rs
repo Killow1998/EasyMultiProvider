@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 pub const REPOSITORY_URL: &str = "https://github.com/Killow1998/EasyMultiProvider";
 pub const RELEASE_API_URL: &str =
-    "https://api.github.com/repos/Killow1998/EasyMultiProvider/releases?per_page=100";
+    "https://api.github.com/repos/Killow1998/EasyMultiProvider/releases/latest";
 pub const MAX_RELEASE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MODULE_COMPAT: &str = "EMP-module-compat-v1.json";
@@ -46,6 +46,18 @@ impl UpdateEndpoints {
             repository_url: repository_url.into(),
             release_api_url: release_api_url.into(),
             allow_loopback_http: true,
+        }
+    }
+
+    pub(super) fn github_latest(&self) -> bool {
+        self.release_api_url.ends_with("/releases/latest")
+    }
+
+    pub(super) fn release_list(&self) -> &str {
+        if self.github_latest() {
+            self.release_api_url.trim_end_matches("/latest")
+        } else {
+            &self.release_api_url
         }
     }
 
@@ -189,6 +201,7 @@ pub struct ModuleQuery {
 #[derive(Clone, Copy)]
 pub enum ModuleDownload<'a> {
     Install,
+    CorePreflight,
     Update(Option<&'a str>),
 }
 
@@ -237,7 +250,7 @@ impl<T: serde::de::DeserializeOwned, H: serde::de::DeserializeOwned> Compatibili
 }
 
 pub struct CoreRelease {
-    pub(super) release: Release,
+    pub(super) tag: String,
     pub(super) manifest: Vec<u8>,
 }
 
@@ -245,8 +258,7 @@ impl CoreRelease {
     pub fn compatibility<T: serde::de::DeserializeOwned, H: serde::de::DeserializeOwned>(
         &self,
     ) -> Result<Compatibility<T, H>> {
-        Compatibility::parse(&self.manifest, &self.release.tag_name)
-            .ok_or(UpdateError("invalid_release"))
+        Compatibility::parse(&self.manifest, &self.tag).ok_or(UpdateError("invalid_release"))
     }
 }
 
@@ -277,25 +289,20 @@ pub(super) fn module_assets(
     endpoints: &UpdateEndpoints,
     best: &mut [Option<ModuleRelease>],
     eligible: impl Fn(usize, &str) -> bool,
-    mut accept: impl FnMut(usize, &ModuleRelease, Option<Asset>) -> Result<bool>,
+    mut accept: impl FnMut(usize, &ModuleRelease, Asset) -> Result<bool>,
 ) -> Result<()> {
     let records: Vec<serde_json::Value> =
         serde_json::from_slice(raw).map_err(|_| UpdateError("invalid_release"))?;
     let releases: Vec<Release> = records
         .into_iter()
-        .filter_map(|record| {
-            let api3 = record["tag_name"]
+        .filter(|record| {
+            record["tag_name"]
                 .as_str()
-                .and_then(|tag| tag.strip_prefix("emp-mod-"))
-                .is_some_and(|tag| tag.contains("-api3-v"));
-            match serde_json::from_value(record) {
-                Err(_) if api3 => None,
-                result => Some(result.map_err(|_| UpdateError("invalid_release"))),
-            }
+                .is_some_and(|tag| targets.iter().any(|(channel, _)| tag.starts_with(channel)))
         })
-        .collect::<Result<_>>()?;
+        .filter_map(|record| serde_json::from_value(record).ok())
+        .collect();
     for (index, (&(channel, name), selected)) in targets.iter().zip(best).enumerate() {
-        let api3 = channel.ends_with("-api3-v");
         let mut candidates: Vec<_> = releases
             .iter()
             .filter(|release| !release.draft)
@@ -316,22 +323,16 @@ pub(super) fn module_assets(
             {
                 break;
             }
-            let asset = match select_asset(release, name, endpoints) {
-                Err(_) if api3 => continue,
-                result => result?,
+            let Ok(asset) = select_asset(release, name, endpoints) else {
+                continue;
+            };
+            let Ok(compatibility) = select_asset(release, MODULE_COMPAT, endpoints) else {
+                continue;
             };
             let candidate = ModuleRelease {
                 asset,
                 version: version.to_owned(),
                 notes: limit_release_notes(release.body.as_deref().unwrap_or_default()),
-            };
-            let compatibility = if api3 {
-                let Ok(asset) = select_asset(release, MODULE_COMPAT, endpoints) else {
-                    continue;
-                };
-                Some(asset)
-            } else {
-                None
             };
             if accept(index, &candidate, compatibility)? {
                 *selected = Some(candidate);

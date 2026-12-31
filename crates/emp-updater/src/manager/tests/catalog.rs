@@ -14,6 +14,10 @@ fn release(base: &str, notes: &str) -> String {
 }
 
 fn manager(root: &std::path::Path, base: &str, version: &str) -> UpdateManager {
+    source_manager(root, base, version, "latest")
+}
+
+fn source_manager(root: &std::path::Path, base: &str, version: &str, api: &str) -> UpdateManager {
     UpdateManager::with_endpoints(
         std::env::current_exe().unwrap(),
         vec![
@@ -21,7 +25,7 @@ fn manager(root: &std::path::Path, base: &str, version: &str) -> UpdateManager {
             root.join("config.json").to_string_lossy().into_owned(),
         ],
         version,
-        UpdateEndpoints::for_source(base, format!("{base}/latest")),
+        UpdateEndpoints::for_source(base, format!("{base}/{api}")),
         || panic!("release cache checks must not install or exit"),
     )
     .unwrap()
@@ -221,24 +225,17 @@ fn stable_history_spans_pages_survives_304_and_tracks_the_installed_version() {
             request_budget,
             b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_vec(),
         ),
+        (
+            request_budget,
+            b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_vec(),
+        ),
+        (
+            request_budget,
+            b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_vec(),
+        ),
     ];
     let server = thread::spawn(move || retry::serve_responses(listener, replies));
-    let open = |version: &str| {
-        UpdateManager::with_endpoints(
-            std::env::current_exe().unwrap(),
-            vec![
-                "--config".into(),
-                root.path()
-                    .join("config.json")
-                    .to_string_lossy()
-                    .into_owned(),
-            ],
-            version,
-            UpdateEndpoints::for_source(&base, format!("{base}/releases?per_page=100")),
-            || panic!("read-only release check"),
-        )
-        .unwrap()
-    };
+    let open = |version: &str| source_manager(root.path(), &base, version, "releases?per_page=100");
     let updater = open("0.13.7");
     updater.check().unwrap();
     let snapshot = updater.snapshot();
@@ -270,5 +267,326 @@ fn stable_history_spans_pages_survives_304_and_tracks_the_installed_version() {
     );
     assert_eq!(open("0.14.96").snapshot().release_history.len(), 1);
     assert_eq!(open("9.0.0").snapshot().release_notes, "Latest notes");
-    assert_eq!(server.join().unwrap(), 6);
+    assert_eq!(server.join().unwrap(), 8);
+}
+
+fn page(body: &str, more: bool) -> Vec<u8> {
+    page_with_etag(body, more, "\"latest\"")
+}
+
+fn page_with_etag(body: &str, more: bool, etag: &str) -> Vec<u8> {
+    let link = if more {
+        "Link: <https://example.invalid/unused>; rel=\"next\"\r\n"
+    } else {
+        ""
+    };
+    format!("HTTP/1.1 200 OK\r\n{link}Content-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+}
+
+#[test]
+fn a_complete_history_revalidates_and_persists_intermediate_edits_independently() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let latest = release(&base, "Version three").replace("9.0.0", "3.0.0");
+    let first = format!("[{latest}]");
+    let second = |notes: &str| {
+        serde_json::json!([
+            {"tag_name":"v2.0.0","draft":false,"prerelease":false,"body":notes},
+            {"tag_name":"v1.0.0","draft":false,"prerelease":false,"body":"Installed"}
+        ])
+        .to_string()
+    };
+    let unchanged = b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n";
+    let unavailable = b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let replies = [
+        ("/releases/latest", None, page(&latest, false)),
+        (
+            "/releases?per_page=32",
+            None,
+            page_with_etag(&first, true, "\"first\""),
+        ),
+        (
+            "/releases?per_page=32&page=2",
+            None,
+            page_with_etag(&second("Old version two"), true, "\"second\""),
+        ),
+        ("/releases/latest", Some("\"latest\""), unchanged.to_vec()),
+        (
+            "/releases?per_page=32",
+            Some("\"first\""),
+            unchanged.to_vec(),
+        ),
+        (
+            "/releases?per_page=32&page=2",
+            Some("\"second\""),
+            page_with_etag(&second("New version two"), true, "\"edited\""),
+        ),
+        ("/releases/latest", Some("\"latest\""), unchanged.to_vec()),
+        (
+            "/releases?per_page=32",
+            Some("\"first\""),
+            unchanged.to_vec(),
+        ),
+        (
+            "/releases?per_page=32&page=2",
+            Some("\"edited\""),
+            unavailable.to_vec(),
+        ),
+        ("/releases/latest", Some("\"latest\""), unchanged.to_vec()),
+    ];
+    let requests = replies.each_ref().map(|(path, etag, _)| (*path, *etag));
+    let server = thread::spawn(move || {
+        retry::serve_checked(
+            listener,
+            replies.map(|(_, _, response)| (test_timeout(retry::REQUEST_MARGIN), response)),
+            |n, request| {
+                let (path, etag) = requests[n];
+                assert!(request.starts_with(&format!("get {path} ")), "{request}");
+                assert_eq!(
+                    request
+                        .lines()
+                        .find_map(|line| line.strip_prefix("if-none-match: ")),
+                    etag
+                );
+            },
+        )
+    });
+    let open = |version| source_manager(root.path(), &base, version, "releases/latest");
+    let updater = open("1.0.0");
+    updater.check().unwrap();
+    assert!(updater.snapshot().release_history_complete);
+    assert_eq!(
+        updater.snapshot().release_history[1]["body"],
+        "Old version two"
+    );
+    updater.check().unwrap();
+    let updated = updater.snapshot();
+    assert_eq!(
+        updated.release_history,
+        serde_json::json!([
+            {"version":"v3.0.0","body":"Version three"},
+            {"version":"v2.0.0","body":"New version two"}
+        ])
+        .as_array()
+        .unwrap()
+        .as_slice()
+    );
+    assert!(updated.release_history_complete);
+    let restarted = open("1.0.0");
+    assert_eq!(
+        restarted.snapshot().release_history,
+        updated.release_history
+    );
+    let path = root.path().join("state/update-release.json");
+    let good = std::fs::read(&path).unwrap();
+    restarted.check().unwrap();
+    assert_eq!(
+        restarted.snapshot().release_history,
+        updated.release_history
+    );
+    assert!(restarted.snapshot().release_history_complete);
+    assert_eq!(std::fs::read(path).unwrap(), good);
+    let current = open("3.0.0");
+    current.check().unwrap();
+    assert_eq!(current.snapshot().state, "current");
+    assert_eq!(server.join().unwrap(), requests.len());
+}
+
+#[test]
+fn latest_only_cache_fetches_intermediate_notes_after_a_downgrade_and_304() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let budget = test_timeout(retry::REQUEST_MARGIN);
+    let unchanged = b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_vec();
+    let history =
+        r#"[{"tag_name":"v8.0.0","draft":false,"prerelease":false,"body":"Intermediate notes"}]"#;
+    let replies = [
+        (budget, page(&release(&base, "Newest"), false)),
+        (budget, unchanged.clone()),
+        (budget, page(history, false)),
+        (budget, unchanged.clone()),
+        (budget, unchanged),
+    ];
+    let server = thread::spawn(move || {
+        retry::serve_checked(listener, replies, |n, request| {
+            let path = if n == 2 || n == 4 {
+                "/releases?per_page=32"
+            } else {
+                "/releases/latest"
+            };
+            assert!(request.starts_with(&format!("get {path} ")), "{request}");
+            if n == 1 || n == 3 || n == 4 {
+                assert!(request.contains("if-none-match: \"latest\""));
+            }
+        })
+    });
+    let open = |version| source_manager(root.path(), &base, version, "releases/latest");
+    let current = open("9.0.0");
+    current.check().unwrap();
+    assert_eq!(current.snapshot().state, "current");
+
+    let path = root.path().join("state/update-release.json");
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cache.as_object_mut().unwrap().remove("history_exhausted");
+    cache["history_has_more"] = false.into();
+    std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+
+    let downgraded = open("7.0.0");
+    assert!(!downgraded.snapshot().release_history_complete);
+    downgraded.check().unwrap();
+    let reopened = open("7.0.0");
+    reopened.check().unwrap();
+    for updater in [downgraded, reopened] {
+        let snapshot = updater.snapshot();
+        assert_eq!(snapshot.release_history[1]["version"], "v8.0.0");
+        assert_eq!(snapshot.release_history[1]["body"], "Intermediate notes");
+        assert!(snapshot.release_history_complete);
+    }
+    assert_eq!(server.join().unwrap(), 5);
+}
+
+#[test]
+fn history_failure_keeps_the_update_available_and_old_cache_is_not_a_downgrade() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let latest = page(&release(&base, "Newest"), false);
+    let budget = test_timeout(retry::REQUEST_MARGIN);
+    let history_failure =
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let server = thread::spawn(move || {
+        retry::serve_checked(
+            listener,
+            [
+                (budget, latest.clone()),
+                (budget, history_failure),
+                (budget, latest),
+            ],
+            |n, request| {
+                let path = if n == 1 {
+                    "/releases?per_page=32"
+                } else {
+                    "/releases/latest"
+                };
+                assert!(request.starts_with(&format!("get {path} ")), "{request}");
+            },
+        )
+    });
+    let updater = source_manager(root.path(), &base, "8.0.0", "releases/latest");
+    updater.check().unwrap();
+    let snapshot = updater.snapshot();
+    assert_eq!(snapshot.state, "available");
+    assert_eq!(snapshot.release_notes, "Newest");
+    assert!(!snapshot.release_history_complete);
+    assert_eq!(
+        updater.0.asset.lock().unwrap().as_ref().unwrap().version,
+        "9.0.0"
+    );
+    let current = source_manager(root.path(), &base, "9.0.0", "releases/latest");
+    current.check().unwrap();
+    assert_eq!(current.snapshot().state, "current");
+    assert_eq!(server.join().unwrap(), 3);
+    let newer = source_manager(root.path(), &base, "10.0.0", "releases/latest");
+    assert!(newer.snapshot().latest_version.is_none());
+    assert!(newer.snapshot().release_notes.is_empty());
+}
+
+#[test]
+fn an_oversized_later_page_splits_at_the_same_offset_and_preserves_intermediate_notes() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let notes = |version: &str| {
+        serde_json::json!([{"tag_name":version,"draft":false,"prerelease":false,"body":version}])
+            .to_string()
+    };
+    let budget = test_timeout(retry::REQUEST_MARGIN);
+    let replies = [
+        (budget, page(&release(&base, "Newest"), false)),
+        (budget, page(&notes("v8.0.0"), true)),
+        (budget, page(&" ".repeat(MAX_RELEASE_BYTES + 1), true)),
+        (budget, page(&notes("v7.0.0"), true)),
+        (budget, page(&notes("v6.0.0"), false)),
+    ];
+    let server = thread::spawn(move || {
+        retry::serve_checked(listener, replies, |n, request| {
+            let expected = [
+                "/releases/latest",
+                "/releases?per_page=32",
+                "/releases?per_page=32&page=2",
+                "/releases?per_page=16&page=3",
+                "/releases?per_page=16&page=4",
+            ];
+            assert!(
+                request.starts_with(&format!("get {} ", expected[n])),
+                "{request}"
+            );
+        })
+    });
+    let updater = source_manager(root.path(), &base, "6.0.0", "releases/latest");
+    updater.check().unwrap();
+    let result = updater.snapshot();
+    assert_eq!(result.state, "available");
+    assert!(result.release_history_complete);
+    assert_eq!(
+        result
+            .release_history
+            .iter()
+            .map(|x| x["version"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["v9.0.0", "v8.0.0", "v7.0.0"]
+    );
+    assert_eq!(server.join().unwrap(), 5);
+}
+
+#[test]
+fn github_module_discovery_and_core_preflight_use_siblings_of_latest() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let budget = test_timeout(retry::REQUEST_MARGIN);
+    let replies = [
+        (
+            budget,
+            page(r#"[{"tag_name":"v9.0.0","assets":null}]"#, true),
+        ),
+        (budget, page("[]", false)),
+        (budget, page(&release(&base, "No manifest"), false)),
+    ];
+    let server = thread::spawn(move || {
+        retry::serve_checked(listener, replies, |n, request| {
+            let path = [
+                "/releases?per_page=32",
+                "/releases?per_page=32&page=2",
+                "/releases/tags/v9.0.0",
+            ][n];
+            assert!(request.starts_with(&format!("get {path} ")), "{request}");
+        })
+    });
+    let updater = source_manager(root.path(), &base, "8.0.0", "releases/latest");
+    let query = crate::release::ModuleQuery {
+        id: "team",
+        api3_version: Some("1.0.0".into()),
+        legacy_version: None,
+        repair_api3: false,
+    };
+    let offers = updater
+        .official_module_releases::<serde_json::Value>(
+            &[query],
+            crate::release::ModuleDownload::Update(None),
+            |_| true,
+        )
+        .unwrap();
+    assert!(matches!(
+        offers.as_slice(),
+        [Err(crate::UpdateError("package_missing"))]
+    ));
+    assert!(matches!(
+        updater.core_release("9.0.0"),
+        Err(crate::UpdateError("package_missing"))
+    ));
+    assert_eq!(server.join().unwrap(), 3);
 }

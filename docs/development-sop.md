@@ -87,9 +87,9 @@ Unix 可执行夹具用 `emp_test_support::write_executable`。子进程必须�
 
 模组真实进程验收固定入口为 `cargo xtask module-e2e`（Aero 对照在 Linux x86_64 上运行，
 旧制品要求 glibc 2.38 或更新版本）。命令用 Cargo 构建当前模组并生成过渡清单和 Aero 制品，
-从固定标签获取旧版 Aero，按仓库固定的 SHA256 校验。可用
-`--aero-api2 PATH` 和 `--aero-api3-baseline PATH` 复用已下载的同一资产；缺失或摘要不符
-会失败。Web CI 用 `--package-aero DIR` 获取两种面板的制品。
+从固定标签获取旧版 API3 Aero，按仓库固定的 SHA256 校验。可用
+`--aero-api3-baseline PATH` 复用已下载的同一资产；缺失或摘要不符会失败。
+Web CI 用 `--package-aero DIR` 获取 Aero 制品。
 
 `cargo xtask module-e2e --aero-only` 不需要 Git 历史，运行 Aero 的真实进程场景，涵盖
 规划／执行接力、续聊与回退、服务用量、停用和模型目录。全量命令另从 HEAD 建临时

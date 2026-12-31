@@ -1,4 +1,3 @@
-mod api2;
 mod check;
 mod ci;
 mod cross_check;
@@ -29,10 +28,10 @@ commands:
   ci <profile>|--list              run or list CI test profiles
   package [--skip-service-smoke]   build and smoke-test this platform's native package
   package-server [--output DIR]     build the standalone EMPT server and its checksum
-  package-module ID [--host-api 3] [--output DIR]
+  package-module ID --host-api 3 [--output DIR]
                                    build one official module and its checksum
   module-e2e [--skip-aero | --aero-only | --package-aero DIR]
-             [--aero-api2 PATH] [--aero-api3 PATH] [--aero-test NAME_PREFIX]
+             [--aero-api3 PATH] [--aero-api3-baseline PATH] [--aero-test NAME_PREFIX]
                                    use local Aero executables; filter Aero tests with --aero-only
   cross-check [windows|macos]      clippy the workspace for Windows and macOS from Linux
   loc BASE HEAD [--subtract-merge COMMIT]... [--prefix PATH]...
