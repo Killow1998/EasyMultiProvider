@@ -2,6 +2,7 @@ use super::{
     INTEGRATION_DIR, Scan, Size, USAGE_DB, cleanup_category, pending_team_reports,
     program::Program, safe_path, strip,
 };
+use crate::services::integration::{HistoryRestore, restore_native_configuration};
 use emp_codex::configuration::{
     IntegrationManager, local_auth, preferences::CodexPreferences, search::SearchFeatureManager,
 };
@@ -356,7 +357,7 @@ impl Context {
             None
         };
         if owned {
-            let (result, history) = crate::services::integration::restore_native_configuration(
+            let (result, _) = restore_native_configuration(
                 manager,
                 &SearchFeatureManager::new(
                     manager.config_path().to_owned(),
@@ -367,16 +368,18 @@ impl Context {
                     directory.join("compaction.json"),
                 ),
                 &self.home,
+                HistoryRestore::Required,
             )
-            .map_err(io::Error::other)?;
+            .map_err(|reason| {
+                io::Error::other(if reason == "native_history_unverified" {
+                    "Could not verify native history for all Codex sessions. Close active Codex sessions and finish native restoration before uninstalling. EMP files were preserved."
+                } else {
+                    reason
+                })
+            })?;
             if !result.ok() {
                 return Err(io::Error::other(
                     "Native Codex configuration could not be verified",
-                ));
-            }
-            if history["status"] == "partial" {
-                return Err(io::Error::other(
-                    "Some EMP checkpoints still need native history conversion. Close active Codex sessions and finish native restoration before uninstalling.",
                 ));
             }
         } else if owns_local_login {

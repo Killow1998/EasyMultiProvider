@@ -3,7 +3,7 @@ pub(crate) mod enable;
 pub(crate) mod endpoint;
 mod restore;
 use emp_codex::configuration::IntegrationManager;
-pub(crate) use restore::restore_native_configuration;
+pub(crate) use restore::{HistoryRestore, restore_native_configuration};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::ServerState;

@@ -3,6 +3,143 @@ use emp_test_support::{Deadline, test_timeout};
 use serde_json::{Value, json};
 
 #[test]
+fn uninstall_preserves_data_until_codex_history_is_verified() {
+    use emp_codex::configuration::IntegrationManager;
+    use emp_files::lock::FileLock;
+    use std::fs;
+
+    let workspace = Workspace::new();
+    let home = &workspace.codex_home;
+    let config = &workspace.config_path;
+    workspace.write_config(json!({}));
+    let binding = json!({"config":config,"codex_home":home});
+    write_file(
+        &config.with_file_name("state/storage-owner.json"),
+        &binding.to_string(),
+    );
+    let gateway = config.with_file_name("state/gateway-key");
+    write_file(&gateway, "fixture gateway credential");
+    let integration = workspace.integration_dir();
+    let manager = IntegrationManager::new(
+        workspace.codex_config(),
+        integration.join("lease.json"),
+        None,
+    )
+    .unwrap();
+    assert!(
+        manager
+            .enable("http://127.0.0.1:9", None, true)
+            .unwrap()
+            .ok()
+    );
+    write_file(
+        &integration.join("storage-owner.json"),
+        &json!({
+            "binding":binding,"instance":manager.instance_id
+        })
+        .to_string(),
+    );
+
+    let id = "11111111-1111-4111-8111-111111111111";
+    let rollout = home.join(format!("sessions/{id}.jsonl"));
+    let records = [
+        json!({"type":"session_meta","payload":{"id":id,"history_mode":"legacy"}}),
+        json!({"type":"compacted","payload":{"message":"old checkpoint","replacement_history":[
+            {"type":"compaction","id":"cmp_fixture","encrypted_content":"emp1:Zml4dHVyZSBzdW1tYXJ5"}
+        ]}}),
+    ];
+    let original = format!("{}\n{}\n", records[0], records[1]);
+    write_file(&rollout, &original);
+    let database = rusqlite::Connection::open(home.join("state_1.sqlite")).unwrap();
+    database
+        .execute("CREATE TABLE threads(id TEXT, rollout_path TEXT)", [])
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO threads VALUES (?1,?2)",
+            [id, rollout.to_str().unwrap()],
+        )
+        .unwrap();
+    drop(database);
+
+    let uninstall = || {
+        workspace
+            .command()
+            .args(["uninstall", "--apply", "--config"])
+            .arg(config)
+            .output()
+            .unwrap()
+    };
+    let assert_blocked = |expected_status| {
+        let result = uninstall();
+        assert!(
+            !result.status.success(),
+            "uninstall removed data with {expected_status} history"
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("native history"), "{stderr}");
+        let report: Value =
+            serde_json::from_slice(&fs::read(integration.join("history-restore.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["outcome"]["status"], expected_status);
+        assert!(config.is_file());
+        assert_eq!(
+            fs::read_to_string(&gateway).unwrap(),
+            "fixture gateway credential"
+        );
+        assert_eq!(fs::read_to_string(&rollout).unwrap(), original);
+    };
+    assert_blocked("deferred");
+    assert_eq!(manager.status().unwrap().state, "active");
+
+    let restore = workspace
+        .command()
+        .args(["restore", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert_eq!(manager.status().unwrap().state, "restored");
+    assert_blocked("deferred");
+
+    let locks = home.join("thread-writer-locks");
+    write_file(&locks.join(".coordination.lock"), "");
+    let writer = fs::File::create(locks.join(format!("{id}.lock"))).unwrap();
+    let writer = FileLock::acquire(writer).unwrap();
+    assert_blocked("unchecked");
+    drop(writer);
+
+    let migration = workspace
+        .command()
+        .args(["migrate-history", "--thread-id", id, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        migration.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migration.stderr)
+    );
+    let report: Value = serde_json::from_slice(&migration.stdout).unwrap();
+    assert_eq!(report["threads_repaired"], 1);
+    let result = uninstall();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!config.exists());
+    assert!(!gateway.exists());
+    assert!(
+        fs::read_to_string(rollout)
+            .unwrap()
+            .contains("fixture summary")
+    );
+}
+
+#[test]
 fn linked_codex_home_preserves_native_models_but_rejects_a_redirected_snapshot() {
     let workspace = Workspace::new();
     let target = workspace.root.join("relocated");
