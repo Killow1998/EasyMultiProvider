@@ -354,7 +354,25 @@ pub(crate) fn run() -> Result<ExitCode, String> {
         })?;
         return Ok(ExitCode::SUCCESS);
     }
-    let command = match parse_cli(std::env::args().skip(1)) {
+    let parsed = parse_cli(std::env::args().skip(1));
+    #[cfg(windows)]
+    if !matches!(
+        &parsed,
+        Ok(Cli::Resume
+            | Cli::Serve {
+                open_browser: true,
+                shared: false,
+                ..
+            })
+    ) {
+        // SAFETY: ATTACH_PARENT_PROCESS is a valid console selector and the call takes no pointers.
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+    let command = match parsed {
         Ok(command) => command,
         Err(error) => {
             eprintln!("usage: EMP [-h] [--version] COMMAND ...\nEMP: error: {error}");

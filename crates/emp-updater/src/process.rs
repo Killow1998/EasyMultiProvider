@@ -180,7 +180,15 @@ pub fn spawn(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x00000200 | if visible { 0x00000010 } else { 0x08000000 });
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+        };
+        let console = if visible {
+            CREATE_NEW_CONSOLE
+        } else {
+            CREATE_NO_WINDOW
+        };
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | console);
     }
     #[cfg(windows)]
     let child = spawn_quiet(&mut command)?;
