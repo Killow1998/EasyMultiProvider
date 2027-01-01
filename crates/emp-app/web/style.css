@@ -551,6 +551,7 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 .session-bill-detail [data-bill-components]{display:table;table-layout:fixed;min-width:0;overflow:visible;white-space:normal}
 .session-bill-detail [data-bill-components] th,.session-bill-detail [data-bill-components] td{overflow-wrap:anywhere}
 .session-bill-detail [data-bill-components] th:first-child{width:38%}.session-bill-detail [data-bill-components] th:nth-child(2){width:22%}.session-bill-detail [data-bill-components] th:last-child{width:22%}
+.modal-header [data-stats-recap]{flex:none;margin:0;height:28px;min-height:28px;padding:0 9px;font-size:12px}
 #presentation_stats .period-custom{flex:1 1 760px}
 #presentation_stats .report-status{display:flex;flex:1 1 160px;align-items:center;gap:8px;min-height:30px;margin:0;font-variant-numeric:tabular-nums}
 #presentation_stats .report-status:empty{visibility:hidden}
