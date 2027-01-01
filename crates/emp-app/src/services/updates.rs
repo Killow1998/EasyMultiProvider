@@ -7,10 +7,12 @@ use emp_updater::{Result as UpdateResult, UpdateError};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 pub(crate) struct UpdateState {
     pub(crate) manager: UpdateManager,
     gate: Arc<Gate>,
+    startup: Option<watch::Receiver<bool>>,
 }
 
 struct Gate {
@@ -46,7 +48,7 @@ impl UpdateState {
         address: std::net::SocketAddr,
         launch: crate::lifecycle::Launch,
         installation_rolled_back: bool,
-        startup_pending: bool,
+        startup: Option<watch::Receiver<bool>>,
         handoff: impl Fn() -> UpdateResult<()> + Send + Sync + 'static,
         diagnostics: Arc<Diagnostics>,
         modules: Arc<super::modules::Modules>,
@@ -126,8 +128,21 @@ impl UpdateState {
                 }),
         )
         .expect("release update client configuration is valid");
-        manager.set_startup_pending(startup_pending);
-        Self { manager, gate }
+        manager.set_startup_pending(startup.is_some());
+        Self {
+            manager,
+            gate,
+            startup,
+        }
+    }
+
+    pub(crate) async fn wait_for_startup(&self) {
+        if self.manager.startup_pending()
+            && let Some(mut ready) = self.startup.clone()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), ready.wait_for(|active| *active))
+                .await;
+        }
     }
 
     pub(crate) fn enter(&self) -> Option<RequestPermit> {

@@ -315,8 +315,9 @@ impl ServerHandle {
             Some(plan) if plan.modules_prepared => Startup::PreparedUpdate,
             Some(_) => Startup::BundledUpdate,
         };
+        let (ready, start) = watch::channel(false);
         let (mut handle, listener, callbacks) =
-            Self::start_recorded(context, Arc::clone(&diagnostics), owner, startup)
+            Self::start_recorded(context, Arc::clone(&diagnostics), owner, startup, &start)
                 .inspect_err(record_failure)?;
         let state = Arc::clone(&handle.state);
         if diagnostics
@@ -335,7 +336,6 @@ impl ServerHandle {
         let mut signals = None;
         let mut usage_spawn_failed = false;
         let started = (|| {
-            let (ready, start) = watch::channel(false);
             let listen = || {
                 handle.listener = Some(listener.start(callbacks, Arc::clone(&handle.state))?);
                 diagnostics.journal.event(
@@ -373,6 +373,7 @@ impl ServerHandle {
             ready.send_replace(true);
             Ok(())
         })();
+        drop(ready);
         if let Err(error) = started {
             let fields = if usage_spawn_failed {
                 serde_json::json!({"stage":"background_workers", "error_class":"startup_error"})
@@ -391,6 +392,7 @@ impl ServerHandle {
         diagnostics: Arc<Diagnostics>,
         service_owner: Arc<ServiceOwner>,
         update: Startup,
+        start: &WorkerStart,
     ) -> Result<(Self, HttpListener, HttpListener), AppError> {
         let StartupContext {
             host,
@@ -437,7 +439,7 @@ impl ServerHandle {
                             local_addr,
                             launch,
                             markers.rolled_back,
-                            update != Startup::Normal,
+                            (update != Startup::Normal).then(|| start.clone()),
                             move || {
                                 if let Some(control) = control.upgrade() {
                                     control.stop(crate::server::ShutdownReason::Requested);

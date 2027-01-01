@@ -1084,7 +1084,11 @@ impl Modules {
             let mut snapshot = FileTransaction::new();
             snapshot.remember(&path).map_err(io::Error::other)?;
             snapshot.commit();
-            let mut file = tempfile::tempfile_in(path.parent().unwrap())?;
+            let directory = path.parent().unwrap();
+            self.packages
+                .activate_state_dir(directory)
+                .map_err(io::Error::other)?;
+            let mut file = tempfile::tempfile_in(directory)?;
             let bytes = serde_json::to_vec(&required_installs).expect("module settings serialize");
             file.write_all(&bytes)?;
             file.sync_all()?;

@@ -368,6 +368,9 @@ pub(super) async fn drive_http(
         .test_hooks
         .request(request.raw_path(), &observation, &io);
     if !callback {
+        if inference || responses_upgrade {
+            state.lifecycle.updates().wait_for_startup().await;
+        }
         crate::services::runtime::codex_contacted(request, &state);
     }
     let socket = if !callback && (watch_report || inference || responses_upgrade) {
