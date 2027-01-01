@@ -1795,7 +1795,7 @@ function presentationChangeCustomColor(event) {
 document.addEventListener('input',presentationChangeCustomColor);
 document.addEventListener('change',presentationChangeCustomColor);
 
-const statistics=createStatistics({api,$,tr,esc,getState:selectableServiceState,getLanguage:()=>language,openModal,callReports,serviceName:serviceDisplayName,periodPickerHtml,registerPeriodPicker,periodPickers,refreshPeriod,loadDiagnostics,loadSupportReport});
+const statistics=createStatistics({api,notice,$,tr,esc,getState:selectableServiceState,getLanguage:()=>language,openModal,callReports,serviceName:serviceDisplayName,periodPickerHtml,registerPeriodPicker,periodPickers,refreshPeriod,loadDiagnostics,loadSupportReport});
 const presentationSyncMotion=installMotion(refreshResetCountdowns);
 installInteractions();
 installServiceErrors();

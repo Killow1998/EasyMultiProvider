@@ -15,7 +15,10 @@ use emp_modules::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Weak};
+use std::{
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
 
 pub(crate) const TEAM: &str = "team";
 
@@ -128,10 +131,13 @@ impl TeamHost {
         {
             return Err(inactive());
         }
-        let _change = (!matches!(method, STATE_READ | DISPLAY_NOTICE))
-            .then(|| state.backend.modules.team_host_change())
-            .transpose()
-            .map_err(|code| Failure(409, code.into()))?;
+        let _change = (!matches!(
+            method,
+            STATE_READ | DISPLAY_NOTICE | USAGE_TAIL | USAGE_PENDING
+        ))
+        .then(|| state.backend.modules.team_host_change())
+        .transpose()
+        .map_err(|code| Failure(409, code.into()))?;
         registry.probes.admit_team_host_call(method, check_cancel)?;
         let profile = state.backend.team.profile();
         let ledger = &state.backend.usage.ledger;
@@ -200,27 +206,45 @@ impl TeamHost {
                 }
                 Value::Null
             }
-            USAGE_TAIL => {
-                let request: PendingUsage = decode(params)?;
-                let scopes = self.authorized_scopes(profile, &request.scope_ref)?;
-                encode(
-                    ledger
-                        .team_tail(&scopes)
-                        .map_err(|_| Failure::unavailable())?,
-                )
-            }
             STATE_SAVE => Value::String(profile.save(&state, decode(params)?, lease.is_some())?),
             CREDENTIALS_APPLY => encode(profile.apply(&state, decode(params)?, lease.is_some())?),
             CREDENTIALS_EXPORT => encode(subscriptions::export(&state, &active, decode(params)?)?),
-            USAGE_PENDING => {
+            USAGE_TAIL | USAGE_PENDING => {
                 let request: PendingUsage = decode(params)?;
+                let started = Instant::now();
                 let scopes = self.authorized_scopes(profile, &request.scope_ref)?;
-                let events = ledger
-                    .pending_team_events(&scopes, request.through.as_deref())
-                    .map_err(|_| Failure::unavailable())?;
-                encode(PendingBatch {
-                    events: events.into_iter().map(|(_, payload)| payload).collect(),
-                })
+                let authorized = Instant::now();
+                let result = if method == USAGE_TAIL {
+                    ledger.team_tail(&scopes).map(encode)
+                } else {
+                    ledger
+                        .pending_team_events(&scopes, request.through.as_deref())
+                        .map(|events| {
+                            encode(PendingBatch {
+                                events: events.into_iter().map(|(_, payload)| payload).collect(),
+                            })
+                        })
+                };
+                let elapsed = started.elapsed();
+                if result.is_err() || elapsed >= Duration::from_secs(1) {
+                    state.backend.diagnostics.journal.event(
+                        if result.is_ok() { "info" } else { "warning" },
+                        "team_outbox_read",
+                        &serde_json::json!({
+                            "method":method,
+                            "authorization_ms":(authorized - started).as_millis(),
+                            "ledger_ms":authorized.elapsed().as_millis(),
+                            "ok":result.is_ok(),
+                        }),
+                    );
+                }
+                let reply = result.map_err(|_| Failure::unavailable())?;
+                registry.probes.before_team_outbox_reply();
+                check_cancel()?;
+                if self.authorized_scopes(profile, &request.scope_ref)? != scopes {
+                    return Err(Failure(403, "workspace_usage_scope_forbidden".into()));
+                }
+                reply
             }
             USAGE_ACK => {
                 let request: AckUsage = decode(params)?;
@@ -246,7 +270,8 @@ impl TeamHost {
     }
 
     fn authorized_scopes(&self, profile: &Profile, scope_ref: &str) -> Result<Vec<String>> {
-        let store = profile.snapshot()?;
+        let guard = profile.store.lock().map_err(|_| Failure::unavailable())?;
+        let store = guard.as_ref().ok_or_else(Failure::unavailable)?;
         let scope = store
             .scope()
             .filter(|scope| self.scope_reference(scope) == scope_ref)

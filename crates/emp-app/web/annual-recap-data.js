@@ -50,5 +50,5 @@ export function buildRecapSummary(year, report) {
 
   return {days, activeDays: active.length, firstActive: active[0]?.date, lastActive: active.at(-1)?.date,
     streak, peak, showPeak: tokenDays.length > 1, models, quizOptions: canQuiz ? quizOptions : [],
-    totalTokens, hasTokens, partialTokens, cacheRate, partialCache, milestone};
+    totalTokens, hasTokens, partialTokens, cacheRate, milestone};
 }

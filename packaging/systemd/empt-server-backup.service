@@ -1,0 +1,22 @@
+[Unit]
+Description=Back up the EMP team workspace
+
+[Service]
+Type=oneshot
+User=emp-team
+EnvironmentFile=/etc/emp-team.env
+WorkingDirectory=/var/backups/empt-server-auto
+ExecStart=/usr/local/libexec/empt-server-backup /usr/local/bin/empt-server /var/lib/emp-team
+UMask=0077
+PrivateTmp=true
+Environment=TMPDIR=/var/tmp
+PrivateNetwork=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/empt-server-auto
+ProtectHome=true
+NoNewPrivileges=true
+LimitCORE=0
+Nice=15
+CPUQuota=25%
+IOSchedulingClass=idle
+IOWeight=5

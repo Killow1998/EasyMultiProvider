@@ -1,5 +1,5 @@
 export function mountRecapOverview(root, {year, report, summary, tr, esc, locale}) {
-  const {days, activeDays, streak, models, totalTokens, partialTokens, cacheRate, partialCache} = summary;
+  const {days, activeDays, streak, models, totalTokens, partialTokens, cacheRate} = summary;
   const counts = new Intl.NumberFormat(locale);
   const compact = new Intl.NumberFormat(locale, {notation:'compact', maximumFractionDigits:2});
   const percentage = new Intl.NumberFormat(locale, {style:'percent', minimumFractionDigits:1, maximumFractionDigits:1});
@@ -16,13 +16,15 @@ export function mountRecapOverview(root, {year, report, summary, tr, esc, locale
       (showTokens ? counts.format(n) + ' Token' : tr('recap_stats.call_count', {count:counts.format(n)}));
     return `<span title="${esc(label)}" role="img" aria-label="${esc(label)}"><i style="--height:${n / (highest || 1)}"></i>${index+1}</span>`;
   }).join('');
-  const metric = (label, value, hint, exact = value) =>
-    `<div><span>${label}</span><strong title="${esc(exact)}">${value}</strong><small>${hint}</small></div>`;
+  const metric = (label, value, hint, exact = value, help = '') =>
+    `<div><span>${label}${help ? shadowHelp(help) : ''}</span><strong title="${esc(exact)}">${value}</strong><small>${hint}</small></div>`;
   const calls = report.totals.requests;
   const average = counts.format(Math.round(calls / (activeDays || 1)));
   const total = summary.hasTokens ? compact.format(totalTokens) : '—';
   const tokenHint = !summary.hasTokens ? tr('recap_stats.no_report') :
     partialTokens ? tr('recap_stats.reported') : tr('recap_stats.input_output');
+  const tokenHelp = partialTokens ? tr('recap.partial_usage', {count:counts.format(calls - report.totals.reported_requests)}) :
+    !summary.hasTokens ? tr('recap.missing_usage') : '';
   const scale = Array.from({length:6}, (_,i) => `<i data-heat="${i}"></i>`).join('');
   root.innerHTML = `
     <article class="annual-stats">
@@ -36,8 +38,8 @@ export function mountRecapOverview(root, {year, report, summary, tr, esc, locale
       </div>
       <div class="annual-metrics">
         ${metric(tr('recap_stats.calls'), calls < 1000000 ? counts.format(calls) : compact.format(calls), tr('recap_stats.daily_average',{count:average}), counts.format(calls))}
-        ${metric('Tokens', total, tokenHint, summary.hasTokens ? counts.format(totalTokens) : '—')}
-        ${metric(tr('recap_stats.cache'), cacheRate == null ? '—' : percentage.format(cacheRate), partialCache ? tr('recap_stats.partial_cache') : tr('recap_stats.cache_ratio'))}
+        ${metric('Tokens', total, tokenHint, summary.hasTokens ? counts.format(totalTokens) : '—', tokenHelp)}
+        ${metric(tr('recap_stats.cache'), cacheRate == null ? '—' : percentage.format(cacheRate), tr('recap_stats.cache_ratio'))}
       </div>
       <section>
         <div class="annual-row">
@@ -55,7 +57,7 @@ export function mountRecapOverview(root, {year, report, summary, tr, esc, locale
         <div class="annual-models"></div>
       </section>` : ''}
       <div class="annual-row annual-end">
-        <span>${tr('recap_stats.local')}${partialTokens ? ' · ' + tr('recap_stats.reported') : ''}</span>
+        <span>${tr('recap_stats.local')}</span>
         <button class="secondary" type="button">${tr('recap_stats.print')}</button>
       </div>
     </article>`;

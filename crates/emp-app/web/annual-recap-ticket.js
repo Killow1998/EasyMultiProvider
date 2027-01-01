@@ -1,6 +1,6 @@
 import {recapTrain} from './annual-recap-art.js';
 
-export async function saveAnnualRecapTicket({year, label, title, range, metrics, coverage, source, streak}) {
+export async function saveAnnualRecapTicket({year, label, title, range, metrics, source, streak}) {
   const canvas = document.createElement('canvas');
   canvas.width = 1200;
   canvas.height = 1500;
@@ -59,15 +59,13 @@ export async function saveAnnualRecapTicket({year, label, title, range, metrics,
     context.arc(edge, 1181, 23, 0, Math.PI * 2);
     context.fill();
   }
-  const offset = coverage.length * 23;
-  text(streak, 107, 1306 - offset, 36, {weight: 650, width: 640});
+  text(streak, 107, 1306, 36, {weight: 650, width: 640});
   for (let i = 0; i < 8; i++) {
     const x = 820 + 34 * i;
     for (const [start, width] of [[0, 4], [7, 2], [13, 7], [24, 3], [29, 2]]) {
-      box(x + start, 1260 - offset, width, 56, '#133b40');
+      box(x + start, 1260, width, 56, '#133b40');
     }
   }
-  coverage.forEach((note, index) => text(note, 107, 1366 - offset + index * 48, 29, {width: 990}));
   text(source, 72, 1465, 27, {color: '#fff8df'});
 
   const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));

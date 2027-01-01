@@ -50,6 +50,6 @@ registerUiCopy({
   'recap.known_tokens': ['已报告 Token', 'Reported tokens'],
   'recap.cache_rate': ['缓存读取占比', 'Cache-read share'],
   'recap.token_count': ['{tokens} Token', '{tokens} tokens'],
-  'recap.partial_cache': ['部分记录缺少缓存或输入明细，不计算缓存读取占比。', 'The cache-read share is omitted because input or cache details are incomplete.'],
+  'recap.partial_usage': ['有 {count} 条调用的用量不完整，只统计已报告的 Token。', 'Usage is incomplete for {count} calls. Only reported tokens are included.'],
   'recap.missing_usage': ['这一年有调用记录，但未报告输入或输出 Token。', 'Calls were recorded, but no input or output tokens were reported.'],
 });

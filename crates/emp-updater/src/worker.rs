@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub const MACOS_BUNDLE_BINARY: &str = "Contents/MacOS/EMP";
 pub const MACOS_LEGACY_BINARY: &str = "Contents/Resources/EMP";
 pub const UPDATE_READY_WAIT: FixedWait = FixedWait::new(Duration::from_secs(60));
+const STARTUP_POLL: Duration = Duration::from_millis(200);
 pub(super) const MAX_PLAN_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -242,7 +243,7 @@ pub fn run(plan_path: &Path) -> Result<u8> {
                 clippy::disallowed_methods,
                 reason = "候选服务就绪和退出以固定间隔轮询，保留既有启动超时"
             )]
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(STARTUP_POLL);
         }
         Err(UpdateError("startup_failed"))
     })();
@@ -336,9 +337,9 @@ impl StartupPlan {
             }
             #[expect(
                 clippy::disallowed_methods,
-                reason = "兼容旧 worker 的成功回执按既有两秒间隔观察"
+                reason = "按更新进程检查就绪文件的间隔读取成功回执"
             )]
-            std::thread::sleep(remaining.min(Duration::from_secs(2)));
+            std::thread::sleep(remaining.min(STARTUP_POLL));
         }
     }
 

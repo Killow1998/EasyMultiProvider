@@ -223,7 +223,13 @@ impl UpdateFixture {
     }
 
     fn inference(&self, token: &str, model: &str) -> support::Response {
-        http(
+        let deadline = Deadline::after(support::io_timeout());
+        let stream = self.send_inference(token, model, &deadline);
+        support::Response::read_before(stream, &deadline).unwrap()
+    }
+
+    fn send_inference(&self, token: &str, model: &str, deadline: &Deadline) -> TcpStream {
+        support::http::send_request(
             self.port(),
             "POST",
             "/v1/responses",
@@ -236,7 +242,9 @@ impl UpdateFixture {
                 &json!({"model":model,"input":"startup confirmation","stream":false}),
             )
             .unwrap(),
+            deadline,
         )
+        .unwrap()
     }
 }
 
@@ -264,6 +272,7 @@ fn rich_catalog_preserves_native_bytes_only_after_confirmation() {
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
     let mut fixture = UpdateFixture::new(workspace);
+    fs::remove_dir(&fixture.modules).unwrap();
     fixture.legacy_prepared = true;
     let _core = fixture.start_candidate();
     let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
@@ -758,16 +767,8 @@ fn required_candidates_commit_only_after_success() {
             .all(|row| row["active"] == false),
         "{rows}"
     );
-    assert!(matches!(
-        fixture.inference(DEVICE_KEY, "responses/model").status,
-        401 | 503
-    ));
-    assert!(matches!(
-        fixture
-            .inference(support::NATIVE_TOKEN, "auto/probe")
-            .status,
-        404 | 503
-    ));
+    let gateway_call = fixture.send_inference(DEVICE_KEY, "responses/model", &deadline);
+    let aggregate_call = fixture.send_inference(support::NATIVE_TOKEN, "auto/probe", &deadline);
     assert_eq!(
         status(&request(
             fixture.port(),
@@ -834,12 +835,13 @@ fn required_candidates_commit_only_after_success() {
     eventually(&deadline, "Team acknowledges the queued report", || {
         ledger.team_events(&scope).unwrap().is_empty().then_some(())
     });
-    let response = fixture.inference(DEVICE_KEY, "responses/model");
-    assert_eq!(response.status, 200, "{}", response.text());
-    let response = fixture.inference(support::NATIVE_TOKEN, "auto/probe");
-    assert_eq!(response.status, 200, "{}", response.text());
+    for call in [gateway_call, aggregate_call] {
+        let response = support::Response::read_before(call, &deadline).unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+    }
     assert_eq!(upstream.next_forwarded().path, "/v1/responses");
     assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+    upstream.assert_idle();
     assert_eq!(
         status(&request(
             fixture.port(),

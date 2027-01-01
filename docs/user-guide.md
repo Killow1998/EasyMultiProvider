@@ -253,7 +253,8 @@ records and any token usage reported upstream.
   View this EMP instance’s recorded usage with the arrow keys or autoplay, or skip to
   Detailed overview. Statistics filters do not affect the recap. Use **Save ticket**
   to export a PNG without account or model names.
-  Missing usage is marked, and the recap does not read conversation content.
+  If usage is incomplete, select **?** next to Tokens in Detailed overview for details.
+  The recap does not read conversation content.
 - **Statistics > Session bills**: search by session name or ID, sort by recent
   activity, tokens or estimated USD, and expand model usage and cache reads/writes.
   Auto Review, Sidechat and subagent usage belongs to the main conversation, with

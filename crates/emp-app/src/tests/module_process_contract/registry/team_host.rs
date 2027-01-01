@@ -16,8 +16,9 @@ use emp_modules::{
     peer::{CallError, Handlers, Peer, PeerHandle, ResponseError, Side},
     team_host::{
         ACTIVATE, BEGIN_OPERATION, COMMAND_ROUTE, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DRAIN,
-        END_OPERATION, NATIVE_SHARE, NOTICES_ROUTE, STATE_READ, STATE_SAVE, STATUS_ROUTE,
-        SharePayload, SubscriptionSnapshot, USAGE_ACK, USAGE_PENDING, USAGE_READY,
+        END_OPERATION, LoginState, NATIVE_SHARE, NOTICES_ROUTE, STATE_CLEAR, STATE_READ,
+        STATE_SAVE, STATUS_ROUTE, SharePayload, SubscriptionSnapshot, USAGE_ACK, USAGE_PENDING,
+        USAGE_READY, USAGE_TAIL,
     },
 };
 use serde_json::{Value, json};
@@ -1461,6 +1462,85 @@ async fn expect_ready(peer: &PeerHandle) {
             .unwrap(),
         Value::Null
     );
+}
+
+#[test]
+fn in_flight_outbox_read_does_not_return_after_its_workspace_is_revoked_or_replaced() {
+    for (method, switch_workspace) in [(USAGE_TAIL, false), (USAGE_PENDING, true)] {
+        fixture(async move |server, _| {
+            let peer = active(server).connection.clone();
+            expect_ready(&peer).await;
+            let original_scope = format!("{WORKSPACE}:{MEMBER}:{DEVICE}");
+            let original_id = queue(server, &original_scope, "old-workspace-event");
+            let profile = read(&peer).await;
+            let old_ref = &profile["scope_ref"];
+            let probe = &server
+                .state
+                .backend
+                .modules
+                .registry
+                .probes
+                .before_team_outbox_reply;
+            let (reading, resume) = pause(probe);
+            let result = peer
+                .start_request(
+                    HOST_CALL,
+                    json!({
+                        "method":method,"params":{"scope_ref":old_ref},"wait_for_reply":true
+                    }),
+                )
+                .unwrap();
+            observed(reading).await;
+            if switch_workspace {
+                let mut session = profile["profile"]["session"].clone();
+                session["identity"]["workspace"]["id"] = json!(OTHER);
+                session["token"] = json!("different-workspace-test-token");
+                crate::modules::module_policy(&server.state).commit_team_login_for_test(
+                    LoginState {
+                        authorized_operation: String::new(),
+                        expected_revision: profile["revision"].as_str().unwrap().into(),
+                        session,
+                    },
+                );
+            } else {
+                let revoked = call(&peer, STATE_CLEAR, json!({
+                    "expected_revision":profile["revision"],"token":profile["profile"]["session"]["token"]
+                })).await;
+                assert_eq!(revoked, json!({"value":null}));
+            }
+            resume.send(()).unwrap();
+            let result = tokio::task::spawn_blocking(move || result.wait(budget()).unwrap())
+                .await
+                .unwrap();
+            error(&result, "workspace_usage_scope_forbidden");
+            error(
+                &call(
+                    &peer,
+                    USAGE_ACK,
+                    json!({
+                        "scope_ref":old_ref,"event_ids":[original_id]
+                    }),
+                )
+                .await,
+                "workspace_usage_scope_forbidden",
+            );
+            let ledger = &server.state.backend.usage.ledger;
+            assert_eq!(
+                ledger.team_events(&original_scope).unwrap()[0].0,
+                original_id
+            );
+            if switch_workspace {
+                let replacement_ref = read(&peer).await["scope_ref"].clone();
+                assert_ne!(&replacement_ref, old_ref);
+                let replacement_scope = format!("{OTHER}:{MEMBER}:{DEVICE}");
+                let replacement_id = queue(server, &replacement_scope, "new-workspace-event");
+                let reply = call(&peer, USAGE_PENDING, json!({"scope_ref":replacement_ref})).await;
+                let events = reply["value"]["events"].as_array().unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0]["id"], replacement_id);
+            }
+        });
+    }
 }
 
 #[test]

@@ -26,6 +26,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -442,10 +443,14 @@ fn team_invite_result_and_login_credentials_stay_out_of_the_core_journal() {
 }
 
 async fn check_access(server: &ServerHandle, shared: bool) -> Value {
-    budget_request(active(server).connection.clone(), shared).await
+    budget_request(active(server).connection.clone(), shared, budget()).await
 }
 
-async fn budget_request(peer: emp_modules::peer::PeerHandle, shared: bool) -> Value {
+async fn budget_request(
+    peer: emp_modules::peer::PeerHandle,
+    shared: bool,
+    deadline: Duration,
+) -> Value {
     let id = if shared {
         format!("team-{SHARE}")
     } else {
@@ -457,7 +462,7 @@ async fn budget_request(peer: emp_modules::peer::PeerHandle, shared: bool) -> Va
             "credential_source":{"id":id,"shared":shared,"projected":false,"identity":null},
             "model":"fixture","forwarded_tier":null,"english":true
         }
-    }), budget()).unwrap()).await.unwrap()["value"].clone()
+    }), deadline).unwrap()).await.unwrap()["value"].clone()
 }
 
 fn queue(server: &ServerHandle, scope: &str, request: &str) -> String {
@@ -1479,6 +1484,80 @@ fn api3_vps_unauthorized_clears_only_the_request_session() {
         });
         assert_eq!(decision["error"]["code"], "workspace_permission_required");
         assert_eq!(status(server, 200).await["joined"], false);
+    });
+}
+
+#[test]
+fn api3_budget_reads_the_empty_outbox_during_an_unrelated_team_write() {
+    fixture(true, false, async |server, _, workspace, _| {
+        assert!(outbox(server, SCOPE).is_empty());
+        let (locked, lock_held) = oneshot::channel();
+        let (release, unlock) = oneshot::channel();
+        let state = server.state.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            let _writes = state.backend.modules.team_host_change().unwrap();
+            locked.send(()).unwrap();
+            unlock.blocking_recv().unwrap();
+        });
+        observed(lock_held).await;
+        let budget_reply = workspace.gate("budget-status");
+        let started = std::time::Instant::now();
+        let query = budget_request(active(server).connection.clone(), true, budget() * 2);
+        tokio::pin!(query);
+        let decision = tokio::select! {
+            decision = &mut query => decision,
+            check = budget_reply => {
+                check.unwrap().reply.send(Reply::Json(StatusCode::OK, json!({
+                    "day":1, "used":5, "limit":5
+                }))).ok().unwrap();
+                query.await
+            }
+        };
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        eprintln!("Authoritative budget reply while unrelated writer was held: {elapsed:?}");
+        assert_eq!(
+            decision["error"]["code"], "workspace_budget_reached",
+            "Team did not enforce the authoritative budget after {elapsed:?}: {decision}"
+        );
+        assert!(outbox(server, SCOPE).is_empty());
+    });
+}
+
+#[test]
+fn api3_budget_failure_stage_reaches_the_core_journal_without_the_workspace_error_body() {
+    fixture(true, false, async |server, root, workspace, _| {
+        let denial = workspace.gate("budget-status");
+        let (decision, ()) = tokio::join!(check_access(server, true), async {
+            let request = observed(denial).await;
+            assert!(request.reply.send(Reply::Json(StatusCode::SERVICE_UNAVAILABLE, json!({
+                "error":{"code":"private-fixture-code","message":"private-fixture-account-body"}
+            }))).is_ok());
+        });
+        assert_eq!(decision["error"]["code"], "workspace_budget_unavailable");
+        change_module(server, "team", "disable", 200).await;
+        let journal = crate::tests::flushed_journal(root, &server.state);
+        let messages = journal
+            .iter()
+            .filter(|event| event["event"] == "module_stderr")
+            .filter_map(|event| event["fields"]["message"].as_str())
+            .collect::<Vec<_>>();
+        let trace = messages
+            .iter()
+            .filter_map(|message| message.split_once("team_budget_stage_failed "))
+            .map(|(_, trace)| trace)
+            .find(|trace| {
+                trace.starts_with("stage=workspace_budget_http elapsed_ms=")
+                    && trace.ends_with(" cause=workspace_request_failed status=Some(503)")
+            })
+            .expect("retained, classified Team budget failure");
+        assert!(
+            messages
+                .iter()
+                .all(|message| !message.contains("private-fixture-"))
+        );
+        eprintln!("Retained Team budget diagnostic: {trace}");
     });
 }
 
@@ -2729,7 +2808,7 @@ fn api3_budget_notice_is_retried_without_duplicate_history() {
             workspace
                 .exhausted
                 .store(true, std::sync::atomic::Ordering::Release);
-            let check = || budget_request(peer.clone(), true);
+            let check = || budget_request(peer.clone(), true, budget());
             assert_eq!(check().await["error"]["code"], "workspace_budget_reached");
             let first = fs::read(history).unwrap();
             let recorded: Value = serde_json::from_slice(&first).unwrap();

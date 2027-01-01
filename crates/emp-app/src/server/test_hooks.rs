@@ -30,6 +30,8 @@ mod implementation {
     impl ModuleHooks {
         pub(crate) fn before_module_status(&self) {}
 
+        pub(crate) fn before_team_outbox_reply(&self) {}
+
         pub(crate) fn team_draining(&self) {}
 
         pub(crate) fn finish_team_drain(&self) -> Result<(), &'static str> {
@@ -315,6 +317,7 @@ mod implementation {
         pub(crate) before_module_status: Mutex<Option<OutputProbe>>,
         pub(crate) before_team_host_write: Mutex<Option<OutputProbe>>,
         pub(crate) before_team_host_read: Mutex<Option<OutputProbe>>,
+        pub(crate) before_team_outbox_reply: Mutex<Option<OutputProbe>>,
         pub(crate) before_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) after_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) fail_after_install_save: AtomicBool,
@@ -401,6 +404,10 @@ mod implementation {
                 .unwrap()
                 .as_ref()
                 .is_none_or(|receipt| receipt(displayed))
+        }
+
+        pub(crate) fn before_team_outbox_reply(&self) {
+            take_probe(&self.before_team_outbox_reply);
         }
 
         /// `fail_after_install_save` models a save that replaced the file and then reported an

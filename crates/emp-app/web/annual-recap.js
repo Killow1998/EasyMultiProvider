@@ -142,15 +142,6 @@ export async function openAnnualRecap(parent, {api, tr, esc, language, signal}) 
     return `${dateText(from)} — ${dateText(to)}`;
   }
 
-  function coverageNotes() {
-    const totals = report.totals;
-    const notes = [];
-    if (summary.partialTokens) notes.push(tr('reports.bill_missing_usage', {count: fullNumber.format(totals.requests - totals.reported_requests)}));
-    else if (!summary.hasTokens) notes.push(tr('recap.missing_usage'));
-    if (summary.partialCache && summary.hasTokens) notes.push(tr('recap.partial_cache'));
-    return notes;
-  }
-
   function ticketData() {
     const metrics = [[formatNumber(report.totals.requests), tr('recap.calls')]];
     if (summary.hasTokens) metrics.push([formatNumber(summary.totalTokens), tr(summary.partialTokens ? 'recap.known_tokens' : 'recap.tokens')]);
@@ -159,7 +150,7 @@ export async function openAnnualRecap(parent, {api, tr, esc, language, signal}) 
     const range = from.getTime() === to.getTime() ? tr('recap.recorded_on', {date: dateText(from)})
       : tr('recap.recorded_between', {from: dateText(from), to: dateText(to)});
     const streak = tr(summary.streak.length === 1 ? 'recap_stats.streak_one' : 'recap_stats.streak', {count: summary.streak.length});
-    return {year, metrics, range, streak, coverage: coverageNotes(), label: tr('recap.ticket'), source: tr('recap.local'),
+    return {year, metrics, range, streak, label: tr('recap.ticket'), source: tr('recap.local'),
       title: tr('recap.ticket_title', {days: daysText(summary.activeDays)})};
   }
 
@@ -168,7 +159,6 @@ export async function openAnnualRecap(parent, {api, tr, esc, language, signal}) 
     ticket.innerHTML = `<div class="recap-ticket-line"><strong>EMP · ${year} · ${esc(data.label)}</strong></div>
       <h1>${esc(data.title)}</h1><p>${esc(data.range)}</p>
       <div class="recap-ticket-numbers">${data.metrics.map(([value, label]) => `<div><b>${esc(value)}</b>${esc(label)}</div>`).join('')}</div>
-      ${data.coverage.map(message => `<p>${esc(message)}</p>`).join('')}
       <div class="recap-ticket-stub recap-ticket-line"><span class="recap-barcode" aria-hidden="true"></span>
         <button type="button" class="recap-save" title="${copy('recap.saved_notice')}">${copy('recap.save')}</button>
       </div><p class="recap-save-message" role="status"></p>`;
@@ -179,7 +169,7 @@ export async function openAnnualRecap(parent, {api, tr, esc, language, signal}) 
   }
 
   function storyContent(stop) {
-    const {activeDays, firstActive, lastActive, streak, milestone, quizOptions, peak, totalTokens, partialTokens} = summary;
+    const {activeDays, firstActive, lastActive, streak, milestone, quizOptions, peak, totalTokens} = summary;
     let line = '', headline = '', detail = '', caption = '';
     if (stop === 'outbound') {
       line = `${year} / ${tr('recap.local')}`;
@@ -214,7 +204,6 @@ export async function openAnnualRecap(parent, {api, tr, esc, language, signal}) 
         detail += ' ' + tr('recap.peak_crossing', {tokens});
       }
     }
-    if (partialTokens && (stop === 'milestone' || stop === 'peak')) caption = coverageNotes()[0];
     return [line, headline, detail, caption];
   }
 

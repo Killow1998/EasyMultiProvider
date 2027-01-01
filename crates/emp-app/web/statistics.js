@@ -2,14 +2,14 @@ function latestAnnualRecapYear(now = new Date()) {
   return now.getMonth() === 0 && now.getDate() <= 10 ? now.getFullYear() - 1 : null;
 }
 
-function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callReports,serviceName,periodPickerHtml,registerPeriodPicker,periodPickers,refreshPeriod,loadDiagnostics,loadSupportReport}) {
+function createStatistics({api,notice,$,tr,esc,getState,getLanguage,openModal,callReports,serviceName,periodPickerHtml,registerPeriodPicker,periodPickers,refreshPeriod,loadDiagnostics,loadSupportReport}) {
   const {number,seconds,tps,rate,outcomes,bindOutcomes} = callReports;
   const chart=createPerformanceChart({esc,tr,getLanguage,number,seconds,tps});
   const facts=createPerformanceView({esc,tr,getLanguage,number,seconds,tps,rate,outcomes,bindOutcomes,definition:title=>title === 'TTFT' ? tr("reports.time_to_first_content") : title === 'TPS' ? tr("reports.generation_speed_definition") : ''});
   const usage=createUsageData({tr,esc,number,serviceName});
   const bills=createSessionBills({api,tr,esc,number,getLanguage});
   let root=null, query=null, report=null, view='overview', metric='tokens', grouping='none', filters={}, dispose=() => {}, timer=null;
-  let annualRecap = null;
+  let annualRecap = null, recapEntry = null;
   const options = rows => rows.map(([id,label])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('');
   function filterHtml() {
     const state=getState();
@@ -18,7 +18,7 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
   }
   function syncRecapEntry() {
     const available = latestAnnualRecapYear() !== null;
-    if (root) root.querySelector('[data-stats-recap-entry]').hidden = !available;
+    if (recapEntry) recapEntry.hidden = !available;
     if (!available) annualRecap?.abort();
     return available;
   }
@@ -26,6 +26,7 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
     window.removeEventListener('focus', syncRecapEntry);
     document.removeEventListener('visibilitychange', syncRecapEntry);
     annualRecap?.abort(); annualRecap=null;
+    recapEntry?.remove(); recapEntry=null;
     query?.cancel(); query=null; dispose(); dispose=()=>{}; facts.stop(); bills.stop();
     if (timer !== null) clearTimeout(timer); timer=null;
     delete periodPickers.presentation_stats; root=null; report=null;
@@ -96,7 +97,7 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
       const {openAnnualRecap} = await import('/assets/annual-recap.js');
       await openAnnualRecap(selectedRoot, {api, tr, esc, language:getLanguage(), signal:controller.signal});
     } catch {
-      if (root === selectedRoot && !controller.signal.aborted) selectedRoot.querySelector('[data-recap-load-status]').textContent = tr('reports.annual_recap_load_failed');
+      if (root === selectedRoot && !controller.signal.aborted) notice(tr('reports.annual_recap_load_failed'), true);
     } finally {
       if (annualRecap === controller) annualRecap = null;
       if (root === selectedRoot) {
@@ -106,8 +107,13 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
     }
   }
   function open() {
-    openModal(tr("statistics"),`<div id="presentation_stats">${periodPickerHtml('presentation_stats',['1h','1d','7d','30d'])}${filterHtml()}<div class="toolbar" data-stats-recap-entry hidden><button type="button" class="secondary" data-stats-recap>${tr("reports.annual_recap")}</button><span class="muted" data-recap-load-status role="status"></span></div><div class="report-tabs" role="group" aria-label="${tr("reports.view")}">${[['overview',tr("reports.overview")],['services',tr("services_title")],['models',tr("models_routes")],['sessions',tr("reports.sessions")],['calls',tr("reports.calls")]].map(([id,label])=>`<button type="button" class="secondary" data-stats-view="${id}" aria-pressed="false">${label}</button>`).join('')}</div><p class="report-status" data-report-status role="status" aria-live="polite"></p><div data-stats-content></div><details class="diagnostics-details"><summary>${tr("reports.system_diagnostics")}</summary><div class="toolbar"><button type="button" class="secondary" data-icon="refresh" onclick="loadDiagnostics();loadSupportReport()">${tr("refresh")}</button><button type="button" class="secondary" data-icon="download" onclick="downloadSupportReport()">${tr("reports.download_redacted_report")}</button></div><div id="support_report"></div><div id="diagnostics_summary"></div><div id="health_summary"></div><div id="diagnostics_records"></div></details></div>`,'',null);
+    openModal(tr("statistics"),`<div id="presentation_stats">${periodPickerHtml('presentation_stats',['1h','1d','7d','30d'])}${filterHtml()}<div class="report-tabs" role="group" aria-label="${tr("reports.view")}">${[['overview',tr("reports.overview")],['services',tr("services_title")],['models',tr("models_routes")],['sessions',tr("reports.sessions")],['calls',tr("reports.calls")]].map(([id,label])=>`<button type="button" class="secondary" data-stats-view="${id}" aria-pressed="false">${label}</button>`).join('')}</div><p class="report-status" data-report-status role="status" aria-live="polite"></p><div data-stats-content></div><details class="diagnostics-details"><summary>${tr("reports.system_diagnostics")}</summary><div class="toolbar"><button type="button" class="secondary" data-icon="refresh" onclick="loadDiagnostics();loadSupportReport()">${tr("refresh")}</button><button type="button" class="secondary" data-icon="download" onclick="downloadSupportReport()">${tr("reports.download_redacted_report")}</button></div><div id="support_report"></div><div id="diagnostics_summary"></div><div id="health_summary"></div><div id="diagnostics_records"></div></details></div>`,'',null);
     root=$('presentation_stats'); filters={}; view='overview'; metric='tokens'; grouping='none';
+    recapEntry=document.createElement('button');
+    recapEntry.type='button'; recapEntry.className='secondary'; recapEntry.dataset.statsRecap='';
+    recapEntry.textContent=tr('reports.annual_recap');
+    recapEntry.onclick=event=>void openRecap(event.currentTarget);
+    $('modal_title').after(recapEntry);
     syncRecapEntry();
     window.addEventListener('focus', syncRecapEntry);
     document.addEventListener('visibilitychange', syncRecapEntry);
@@ -140,10 +146,6 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
       }
       if (button.dataset.statsMetric) metric=button.dataset.statsMetric;
       render();
-    };
-    root.querySelector('[data-stats-recap]').onclick=event=>{
-      root.querySelector('[data-recap-load-status]').textContent='';
-      void openRecap(event.currentTarget);
     };
     root.querySelector('.diagnostics-details').addEventListener('toggle',event=>{if (event.target.open) {void loadDiagnostics();void loadSupportReport();}});
     registerPeriodPicker('presentation_stats','1d',()=>load());

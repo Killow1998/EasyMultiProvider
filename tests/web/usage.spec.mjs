@@ -286,6 +286,9 @@ test.describe('Annual recap', () => {
     await expect(metrics.nth(0)).toHaveAttribute('title', '2');
     await expect(metrics.nth(1)).toHaveAttribute('title', '12');
     await expect(metrics.nth(2)).toHaveAttribute('title', '—');
+    const columns = recap.locator('.annual-metrics > div');
+    await expect(columns.nth(1).getByRole('button')).toHaveCount(1);
+    await expect(columns.nth(2).getByRole('button')).toHaveCount(0);
     await recap.getByRole('button', { name: 'Previous stop', exact: true }).click();
     const file = page.waitForEvent('download');
     await recap.getByRole('button', { name: 'Save ticket', exact: true }).click();

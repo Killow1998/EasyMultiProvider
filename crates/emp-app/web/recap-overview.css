@@ -26,6 +26,8 @@
 .annual-metrics {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .annual-metrics>div+div {border-left:1px solid var(--border);padding-left:clamp(8px,2.4vw,30px)}
 .annual-metrics,.annual-metrics small,.annual-stats output,.annual-stats label,.annual-end,.annual-models span {font-size:13px;color:var(--muted)}
+.annual-metrics>div>span {display:flex;align-items:center;gap:4px;min-height:20px}
+.annual-recap .annual-metrics .shadow-help {border:1px solid var(--border-strong);height:18px;min-height:18px;width:18px;font-size:12px}
 .annual-metrics strong {display:block;font-weight:630;font-size:clamp(20px,3vw,30px);color:var(--text);letter-spacing:-.035em;overflow-wrap:anywhere}
 .annual-stats h3 {font-size:16px;margin:0}
 .annual-scale {gap:4px;color:var(--muted);font-size:11px}
@@ -63,7 +65,7 @@
   .annual-months {width:100%;margin-top:10px;gap:5px}
   .annual-months i {height:calc(60px * var(--height))}
   .annual-metrics,.annual-stats section {padding:18px 0}
-  .annual-metrics {gap:5px}
+  .annual-metrics {gap:5px;grid-template-columns:minmax(0,1fr) minmax(0,.9fr) minmax(0,1.1fr)}
   .annual-metrics,.annual-metrics small {font-size:11px}
   .annual-metrics strong {font-size:clamp(15px,4.4vw,22px)}
   .annual-days button,.annual-scale i {border-radius:1px}
@@ -77,7 +79,7 @@
   }
   body:has(.annual-recap[open] [data-recap-overview]:not([hidden])) > :not(.annual-recap),
   .annual-recap[open]:has([data-recap-overview]:not([hidden])) > :not([data-recap-overview]),
-  .annual-stats label,.annual-end button {display:none!important}
+  .annual-stats label,.annual-end button,.annual-stats .shadow-help,.annual-recap .shadow-feedback {display:none!important}
   dialog.annual-recap[open]:has([data-recap-overview]:not([hidden])) {
     position:static;inset:auto;width:100%;height:auto;max-height:none;max-width:none;
     border:0;box-shadow:none;overflow:visible;display:block;print-color-adjust:exact
