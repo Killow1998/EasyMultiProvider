@@ -147,12 +147,19 @@ fn ledger_maintenance_requires_a_confirmed_quit_and_successful_shutdown() {
                 "POST /api/quit HTTP/1.1\r\nHost: {address}\r\nX-EMP-Session: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
                 server.session_token(),
             );
+            let shutdown_signal = state.lifecycle.signal();
             state.backend.transport.runtime.block_on(async {
                 let mut reply = RawClient::request(address, quit.as_bytes()).await;
                 assert!(reply.head.starts_with("HTTP/1.1 200 "), "{}", reply.head);
                 assert_eq!(
                     reply.rest(&Deadline::after(wire_timeout())).await,
                     br#"{"status":"stopping"}"#
+                );
+                assert_eq!(
+                    tokio::time::timeout(wire_timeout().duration(), shutdown_signal.wait())
+                        .await
+                        .expect("quit response publishes the shutdown reason"),
+                    ShutdownReason::ResponseWritten
                 );
             });
             let journal = hold_journal_event(&state, "usage_ledger_optimized");
