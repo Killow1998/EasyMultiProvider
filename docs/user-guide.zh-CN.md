@@ -26,9 +26,11 @@ Free Native 和 EMP 本地 Key 使用一个 EMP 生图工具，沿用已配置�
 付费 Native 使用原生生图工具。重启 Codex Runtime 加载工具，保留原登录和原会话。
 [登录与图片路由](gateway.md#codex-image-tools-with-an-emp-local-key)。
 
-**EMP 本地 Key** 供这台设备上的 Codex 连接 EMP。要让其他设备或 API 客户端接入，
-请安装多设备网关，在设置中为每台设备创建独立的 Key。更换 Native 登录不会更换网关 Key。
-[网关接入说明](gateway.md)
+**EMP 本地 Key** 供 Codex 连接 EMP，不是管理密钥。其他本机应用可以直接复用本机会话。需要填写 API Key 时，打开 **设置 → 通用 → EMP Key**，默认只允许调用模型。备注可留空，不影响权限。密钥仅在创建时显示一次。
+
+只为可信工具选择「管理及模型调用」。它能更改设置，允许迁移时还能导出登录凭据和 API 密钥。撤销 EMP Key 不会使已导出的凭据失效。
+
+要按设备统计用量或单独断开设备，仍可使用[多设备网关](gateway.md)。更换 Native 登录不会更换网关 Key。
 
 ## 服务接入
 
@@ -375,7 +377,7 @@ HTTP 正文、请求头、Cookie 和凭据。
 
 EMP 已运行时，不用打开网页或重新启动。用 `EMP status` 查状态，`EMP providers list`、`EMP models list`、`EMP accounts list` 分别查服务、模型和订阅。`EMP quota` 读取最近一次额度，不主动刷新；`EMP usage` 查看最近 24 小时用量；`EMP modules list` 列出模组。脚本可以在命令后加 `--json`。
 
-与其他应用共用时，用 `EMP serve --shared` 启动或复用同一配置的服务。共用模式不会打印登录链接，也不会新开启 Codex 接管；已有接管仍按原流程恢复。需要授权时，再用 `EMP serve --shared --open-browser` 登录，在「设置 → 通用 → 应用授权」选择权限。这次登录和从托盘打开一样会更新网页登录状态，不影响已授权的应用和网关 Key。[命令行用法](cli.md) · [第三方应用接入](shared-management-api.md)
+与其他应用共用时，用 `EMP serve --shared` 启动或复用同一配置的服务，无需打开网页。这不会新开启 Codex 接管。需要进入 WebUI 时加 `--open-browser`，网页会话会更新，不影响已有密钥。[命令行用法](cli.md) · [接入本机应用](shared-management-api.md)
 
 需要命令行控制时仍可显式启动服务。下载 Windows 可执行文件后，在 PowerShell 中运行：
 

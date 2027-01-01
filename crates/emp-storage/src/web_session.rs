@@ -114,7 +114,13 @@ pub fn load_or_create_web_session(path: &Path, now: f64) -> Result<WebSession, W
     if let Some(session) = load_web_session(path, now)? {
         return Ok(session);
     }
+    create_web_session(path, now)
+}
 
+pub fn create_web_session(path: &Path, now: f64) -> Result<WebSession, WebSessionError> {
+    if !now.is_finite() {
+        return Err(WebSessionError::ClockInvalid);
+    }
     let mut random = [0_u8; WEB_SESSION_TOKEN_BYTES];
     getrandom::getrandom(&mut random).map_err(|_| WebSessionError::RandomUnavailable)?;
     let session = WebSession {

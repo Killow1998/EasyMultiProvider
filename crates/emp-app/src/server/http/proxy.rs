@@ -2,7 +2,7 @@ use super::{error::EntryError, management::same_origin, raw_head};
 use crate::{
     app::ServerState,
     http::{
-        auth::valid_caller_token,
+        auth::{SocketCredential, valid_caller_token},
         request::{Request, RequestMethod, RequestSource},
     },
     modules::{
@@ -11,7 +11,11 @@ use crate::{
         team_client,
     },
     server::run_blocking,
-    services::{connection_admission::BusinessToken, updates::RequestPermit},
+    services::{
+        connection_admission::BusinessToken,
+        emp_keys::{KEY_PREFIX, LEGACY_KEY_PREFIX},
+        updates::RequestPermit,
+    },
     util::system_now,
 };
 use axum::{
@@ -68,21 +72,43 @@ pub(crate) fn proxy_identity(
     now: f64,
     peer: Option<std::net::IpAddr>,
 ) -> Option<Caller> {
+    proxy_admission(request, state, now, peer).map(|(caller, _)| caller)
+}
+
+fn proxy_admission(
+    request: Request<'_>,
+    state: &ServerState,
+    now: f64,
+    peer: Option<IpAddr>,
+) -> Option<(Caller, Option<SocketCredential>)> {
     if request.header_count("Authorization") > 1 {
         return None;
     }
     let authorization = request.header("Authorization");
     let token = authorization.and_then(bearer_token);
+    if token.is_some_and(|token| token.starts_with(LEGACY_KEY_PREFIX)) {
+        return None;
+    }
+    if let Some(key) = token.filter(|token| token.starts_with(KEY_PREFIX)) {
+        if request.header_count(crate::http::auth::SESSION_HEADER) != 0
+            || !same_origin(request, state.port)
+        {
+            return None;
+        }
+        let caller = state.backend.emp_keys.model_identity(key)?;
+        let id = caller.id.parse().ok()?;
+        return Some((caller, Some(SocketCredential::Key(id))));
+    }
     let gateway = token.and_then(|token| gateway::identity(state, token));
     if gateway.is_some() && request.header("Origin").is_none() {
-        return gateway;
+        return gateway.map(|caller| (caller, None));
     }
     if !same_origin(request, state.port) {
         return None;
     }
     let supplied_session = request.session_token();
     if gateway.is_some() {
-        return gateway;
+        return gateway.map(|caller| (caller, None));
     }
     if token.is_some_and(|token| gateway::owns_device_key(state, token)) {
         return None;
@@ -102,13 +128,20 @@ pub(crate) fn proxy_identity(
         )
         && local_proxy_origin(request, peer)
         && local_key;
-    (local_decision
-        || local_image
-        || state.sessions.contains(supplied_session.as_deref(), now)
-        || (local_scheme
-            && token
-                .is_some_and(|token| valid_caller_token(token, &state.backend.codex.auth_path))))
-    .then(local_caller)
+    if local_decision || local_image {
+        return Some((local_caller(), None));
+    }
+    if let Some(session) = supplied_session
+        && state.sessions.contains(Some(&session), now)
+    {
+        return Some((
+            local_caller(),
+            Some(SocketCredential::Session(session.into())),
+        ));
+    }
+    (local_scheme
+        && token.is_some_and(|token| valid_caller_token(token, &state.backend.codex.auth_path)))
+    .then(|| (local_caller(), None))
 }
 
 fn local_proxy_origin(request: Request<'_>, peer: Option<IpAddr>) -> bool {
@@ -119,7 +152,7 @@ pub(super) fn local_caller() -> Caller {
     Caller {
         id: "local".into(),
         name: String::new(),
-        used_device_key: false,
+        uses_caller_key: false,
     }
 }
 
@@ -154,12 +187,16 @@ pub(crate) fn request_source(
     admitted: Option<CallerDelegation>,
 ) -> RequestSource {
     let delegation = admitted;
-    let caller = delegation
+    let admission = delegation
         .as_ref()
-        .map(|delegate| delegate.caller.clone())
-        .or_else(|| proxy_identity(request, state, now, peer));
+        .map(|delegate| (delegate.caller.clone(), None))
+        .or_else(|| proxy_admission(request, state, now, peer));
+    let (caller, socket_credential) = admission
+        .map(|(caller, credential)| (Some(caller), credential))
+        .unwrap_or_default();
     RequestSource {
         caller,
+        socket_credential,
         peer,
         delegation,
         aero_lease: None,
@@ -171,6 +208,16 @@ pub(crate) fn require_model_catalog(
     state: &ServerState,
     now: f64,
 ) -> Result<(), EntryError> {
+    if request.header_count("Authorization") > 1
+        || request
+            .header("Authorization")
+            .and_then(bearer_token)
+            .is_some_and(|token| {
+                token.starts_with(KEY_PREFIX) || token.starts_with(LEGACY_KEY_PREFIX)
+            })
+    {
+        return require_proxy(request, state, now);
+    }
     if same_origin(request, state.port) || proxy_allowed(request, state, now) {
         return Ok(());
     }

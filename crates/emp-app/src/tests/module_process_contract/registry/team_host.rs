@@ -1236,7 +1236,7 @@ fn publish_operation(server: &ServerHandle, selection: Option<Option<String>>) -
                 caller: Caller {
                     id: "local".into(),
                     name: "Local".into(),
-                    used_device_key: false,
+                    uses_caller_key: false,
                 },
                 authorization: None,
             },

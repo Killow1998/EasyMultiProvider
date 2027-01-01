@@ -10,6 +10,7 @@ use crate::http::{
     request::{Request, RequestMethod},
 };
 use crate::server::{connection::ConnectionContext, run_blocking};
+use crate::services::emp_keys::{KEY_PREFIX, KeyError, LEGACY_KEY_PREFIX};
 use crate::util::system_now;
 use axum::{
     Extension,
@@ -17,7 +18,7 @@ use axum::{
     http::request::Parts,
     routing::{MethodFilter, MethodRouter, get, on, post},
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 pub(crate) fn session_header_value(request: Request<'_>) -> Option<String> {
     if request.header_count(SESSION_HEADER) != 1 {
@@ -98,7 +99,27 @@ async fn exchange_session(
     .map_err(|_| EntryError::internal())?
 }
 
-pub(crate) struct ManagementSession(pub(crate) String);
+pub(crate) enum ManagementSession {
+    Local(String),
+    Key(uuid::Uuid),
+}
+
+pub(super) fn management_bearer(request: Request<'_>) -> Option<&str> {
+    if request.header_count("Authorization") != 1 {
+        return None;
+    }
+    request
+        .header("Authorization")
+        .and_then(emp_transport::bearer_token)
+}
+
+pub(super) fn mixed_credentials() -> EntryError {
+    EntryError::Json(
+        400,
+        "Send only one EMP management credential",
+        Some("management_identity_conflict"),
+    )
+}
 
 pub(crate) type ManagementRead = fn(&ServerState) -> JsonReply;
 
@@ -141,6 +162,20 @@ where
 }
 
 impl ManagementSession {
+    pub(crate) fn identity(&self) -> Cow<'_, str> {
+        match self {
+            Self::Local(token) => Cow::Borrowed(token),
+            Self::Key(id) => Cow::Owned(format!("key:{id}")),
+        }
+    }
+
+    pub(crate) fn is_valid(&self, state: &ServerState, now: f64) -> bool {
+        match self {
+            Self::Local(token) => state.sessions.contains(Some(token), now),
+            Self::Key(id) => state.backend.emp_keys.has_management_identity(*id),
+        }
+    }
+
     pub(crate) fn require(
         request: Request<'_>,
         state: &ServerState,
@@ -158,10 +193,36 @@ impl ManagementSession {
                 _ => EntryError::CrossOrigin("management session is required"),
             });
         }
+        let module_bearer = crate::http::request::module_runtime_target(request.target).is_some()
+            && management_bearer(request).is_some_and(|token| {
+                !token.starts_with(KEY_PREFIX) && !token.starts_with(LEGACY_KEY_PREFIX)
+            });
+        if request.header_count("Authorization") != 0 && !module_bearer {
+            if request.header_count(SESSION_HEADER) != 0 {
+                return Err(mixed_credentials());
+            }
+            let key = management_bearer(request)
+                .filter(|token| token.starts_with(KEY_PREFIX))
+                .ok_or(EntryError::ManagementSession)?;
+            let id =
+                state
+                    .backend
+                    .emp_keys
+                    .management_identity(key)
+                    .map_err(|error| match error {
+                        KeyError::Forbidden => EntryError::Json(
+                            403,
+                            "This key lacks the required management permission",
+                            Some("management_scope_required"),
+                        ),
+                        _ => EntryError::ManagementSession,
+                    })?;
+            return Ok(Self::Key(id));
+        }
         request
             .session_token()
             .filter(|token| state.sessions.contains(Some(token), now))
-            .map(Self)
+            .map(Self::Local)
             .ok_or(EntryError::ManagementSession)
     }
 }
@@ -361,12 +422,13 @@ impl FromRequestParts<RecoveryAccess> for RecoveryMutation {
 
 pub(crate) fn issue_export_confirmation(
     state: &ServerState,
+    identity: &str,
     now: f64,
 ) -> Result<JsonReply, EntryError> {
     use crate::http::auth::{EXPORT_CONFIRMATION_LIFETIME_SECONDS, EXPORT_CONFIRMATION_OPERATION};
     let confirmation = state
         .sessions
-        .issue_export_confirmation(EXPORT_CONFIRMATION_OPERATION, now)
+        .issue_export_confirmation(identity, EXPORT_CONFIRMATION_OPERATION, now)
         .ok_or_else(EntryError::internal)?;
     Ok(JsonReply::new(
         200,
@@ -381,11 +443,13 @@ pub(crate) fn issue_export_confirmation(
 
 pub(crate) fn consume_export_confirmation(
     state: &ServerState,
+    identity: &str,
     supplied: &str,
     path: &str,
     now: f64,
 ) -> Result<(), EntryError> {
     if state.sessions.consume_export_confirmation(
+        identity,
         supplied,
         crate::http::auth::EXPORT_CONFIRMATION_OPERATION,
         now,

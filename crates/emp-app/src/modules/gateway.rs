@@ -58,7 +58,7 @@ pub(crate) fn identity(state: &ServerState, token: &str) -> Option<Caller> {
         Some(Caller {
             id: "shared".into(),
             name: String::new(),
-            used_device_key: false,
+            uses_caller_key: false,
         })
     } else {
         modules.gateway_clients.identify(token, &planner)
@@ -255,7 +255,7 @@ impl GatewayClientsHandle {
             .then_some(Caller {
                 id: caller.id,
                 name: caller.name,
-                used_device_key: true,
+                uses_caller_key: true,
             })
     }
 

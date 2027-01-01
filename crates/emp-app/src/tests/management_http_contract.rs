@@ -998,9 +998,10 @@ fn migration_export_confirmation_is_single_use_and_session_bound() {
     let wrong_operation = server
         .state
         .sessions
-        .issue_export_confirmation("/api/migration/import", now)
+        .issue_export_confirmation(&server.session_token(), "/api/migration/import", now)
         .expect("issue import-scoped confirmation");
     assert!(!server.state.sessions.consume_export_confirmation(
+        &server.session_token(),
         &wrong_operation,
         "/api/migration/export",
         now,
@@ -1009,7 +1010,7 @@ fn migration_export_confirmation_is_single_use_and_session_bound() {
     let confirmation = server
         .state
         .sessions
-        .issue_export_confirmation("/api/migration/export", now)
+        .issue_export_confirmation(&server.session_token(), "/api/migration/export", now)
         .expect("issue confirmation");
     server
         .state
@@ -1017,6 +1018,7 @@ fn migration_export_confirmation_is_single_use_and_session_bound() {
         .rotate(now + 1.0)
         .expect("rotate session");
     assert!(!server.state.sessions.consume_export_confirmation(
+        &server.session_token(),
         &confirmation,
         "/api/migration/export",
         now + 2.0,
@@ -1025,9 +1027,10 @@ fn migration_export_confirmation_is_single_use_and_session_bound() {
     let expired = server
         .state
         .sessions
-        .issue_export_confirmation("/api/migration/export", now + 3.0)
+        .issue_export_confirmation(&server.session_token(), "/api/migration/export", now + 3.0)
         .expect("issue expiring confirmation");
     assert!(!server.state.sessions.consume_export_confirmation(
+        &server.session_token(),
         &expired,
         "/api/migration/export",
         now + 64.0,
@@ -1193,4 +1196,29 @@ fn name_only_import_reuses_authenticated_account_and_language_changes_only_prefe
     assert_eq!(before["accounts"], after["accounts"]);
     assert_eq!(before["providers"], after["providers"]);
     server.shutdown().unwrap();
+}
+
+#[test]
+fn issued_key_cannot_authorize_a_sibling_config_in_the_same_state_directory() {
+    use crate::services::emp_keys::{EmpKeys, KeyError, Permission};
+
+    let fixture = emp_test_support::fixture_dir().unwrap();
+    let root = fixture.path();
+    let state = root.join("state");
+    let first = root.join("first.json");
+    let second = root.join("second.json");
+    let issued = EmpKeys::open(&first, &state)
+        .issue(None, Permission::ManagementAndModel)
+        .unwrap();
+    let issued = serde_json::to_value(issued).unwrap();
+    let api_key = issued["api_key"].as_str().unwrap();
+    let key_id = uuid::Uuid::parse_str(issued["key"]["id"].as_str().unwrap()).unwrap();
+    let first = EmpKeys::open(&first, &state);
+    assert_eq!(first.management_identity(api_key).unwrap(), key_id);
+    let second = EmpKeys::open(&second, &state);
+    assert!(matches!(
+        second.management_identity(api_key),
+        Err(KeyError::Unauthorized)
+    ));
+    assert!(second.model_identity(api_key).is_none());
 }

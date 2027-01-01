@@ -32,7 +32,7 @@ impl Error {
                 "Could not verify EMP for this configuration. Check --config and --port."
             }
             Self::Session => {
-                "No valid local management session. Reopen the management page from EMP."
+                "No valid local management session. Check that EMP is running for this configuration."
             }
             Self::InvalidReply => "Invalid reply from the EMP management API.",
             Self::Http(404) => {
@@ -101,6 +101,16 @@ impl LocalCore {
         self.request(HttpMethod::Get, path, config, None)
     }
 
+    pub(super) fn session(&self, config: &Path) -> Result<Value, Error> {
+        let now = system_now();
+        let session = read_session(config, now)?;
+        Ok(serde_json::json!({
+            "origin":self.origin,
+            "session":session.token(),
+            "expires_in":session.remaining_seconds_at(now),
+        }))
+    }
+
     pub(super) fn open_management(&self, config: &Path) -> Result<bool, Error> {
         let reply = self.request(
             HttpMethod::Post,
@@ -123,10 +133,7 @@ impl LocalCore {
             headers.insert("Content-Type".into(), "application/json".into());
         }
         if let Some(config) = config {
-            let session_path = emp_state::web_session_path(config).map_err(|_| Error::Session)?;
-            let session = emp_state::web_session::load_web_session(&session_path, system_now())
-                .map_err(|_| Error::Session)?
-                .ok_or(Error::Session)?;
+            let session = read_session(config, system_now())?;
             headers.insert(SESSION_HEADER.to_owned(), session.token().to_owned());
         }
         self.runtime.block_on(async {
@@ -150,4 +157,11 @@ impl LocalCore {
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidReply)
         })
     }
+}
+
+fn read_session(config: &Path, now: f64) -> Result<emp_state::WebSession, Error> {
+    let path = emp_state::web_session_path(config).map_err(|_| Error::Session)?;
+    emp_state::web_session::load_web_session(&path, now)
+        .map_err(|_| Error::Session)?
+        .ok_or(Error::Session)
 }

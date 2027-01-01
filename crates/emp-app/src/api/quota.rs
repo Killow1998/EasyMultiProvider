@@ -19,7 +19,7 @@ pub(crate) async fn next_frame(
     state: &ServerState,
 ) -> Option<(Vec<u8>, bool)> {
     let changes = subscription.next(QUOTA_EVENT_KEEP_ALIVE).await?;
-    if !state.sessions.contains(Some(&session.0), system_now()) {
+    if !session.is_valid(state, system_now()) {
         return None;
     }
     if changes.quit {

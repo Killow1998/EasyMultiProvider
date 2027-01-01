@@ -298,9 +298,9 @@ fn serve_error(error: &AppError, english: bool) -> String {
         }
         AppError::ServiceOwned => {
             return if english {
-                "another EMP service owns this configuration. Open the existing EMP window, or quit that instance before starting EMP again."
+                "another EMP service owns this configuration. Open the existing EMP window. If you just chose Quit, wait for EMP to finish closing and try again."
             } else {
-                "已有 EMP 进程占用此配置。请打开已有窗口，或退出原进程后再启动。"
+                "已有 EMP 进程占用此配置。如果刚点过「退出」，请等 EMP 完全退出后重试。若仍在使用，请打开已有窗口，或退出原进程后再启动。"
             }
             .to_owned();
         }

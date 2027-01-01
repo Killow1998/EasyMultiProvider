@@ -420,7 +420,16 @@ impl NativeSession {
                         usage.drained();
                         return NativeTurnResult::Closed;
                     }
-                    Message::Interrupt(ClientRequest(text, _)) => {
+                    Message::Interrupt(request) => {
+                        if websocket
+                            .credential
+                            .and_then(|credential| credential.command_denial(state))
+                            .is_some()
+                        {
+                            pending_request.push(request);
+                            continue;
+                        }
+                        let ClientRequest(text, _) = request;
                         if let Err(error) = client.send_text(&text).await {
                             websocket.observation.native_continuation().transport_error =
                                 Some(error.to_string());

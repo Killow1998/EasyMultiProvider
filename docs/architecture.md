@@ -68,7 +68,7 @@ are a navigation improvement; no repository-wide independence or CPU/RAM gain
 is claimed.
 
 Formal migration previews keep decrypted packages server-side, at most four for
-30 minutes, bound to the authenticated management session. The browser receives
+30 minutes, bound to the authenticated management identity. The browser receives
 an opaque token and scrubbed metadata. The pure Rust selection owner excludes
 unselected services, models and credentials. Import uses existing account locks
 and transactions; observation retains separate commit/catalog publication stages.
@@ -79,7 +79,7 @@ configuration and closes only the same import view.
 File and LAN input share the preview cache's binary decode/validation boundary;
 LAN delivery passes the encrypted bytes directly, without a Base64/JSON roundtrip.
 The cache moves each decoded payload into storage after deriving the scrubbed
-response. The HTTP adapter authenticates the management session once and passes
+response. The HTTP adapter authenticates the local session or management Key and passes
 that identity through each operation.
 The Shadow bridge keeps its own read-only cache and never forwards a write.
 Its fetch adapter adds the scrubbed browser draft for preview/demo requests;

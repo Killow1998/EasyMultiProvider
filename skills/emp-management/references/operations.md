@@ -1,10 +1,10 @@
 # EMP Management API 操作说明
 
-原有管理员接口以 EMP Core 0.17.0 为基线；共享 Core 能力按实际发现结果使用。路径、输入、输出介质及安全定义以 [openapi.json](openapi.json) 为准。先按 method + path 或 operationId 查接口，不要根据功能名称拼 URL。Team、Gateway、Decision 的端点还要求对应模组活动；Team 的工作空间角色独立于本机管理会话。
+管理接口以运行实例的能力为准。路径、输入、输出介质及安全定义以 [openapi.json](openapi.json) 为准。先按 method + path 或 operationId 查接口，不要根据功能名称拼 URL。Team、Gateway、Decision 的端点还要求对应模组活动；Team 的工作空间角色独立于本机管理会话。
 
 ## 连接与读取
 
-在目标 EMP 所在主机运行。确认配置和监听端口属于同一实例；默认配置与实例端口不是跨机器的发现机制。脚本直连 `127.0.0.1`，不用系统代理、浏览器 Cookie 或推理 Bearer。CLI 可省略 Origin；不要伪造 Host 或 Origin。已有授权的本机进程可只读复用配置同级 `state/web-session.json` 的 `token`；文件还含 `expires_at`（Unix 秒）。不要把 token 交给另一个实例或复制到别的机器。
+在目标主机上运行。指定实例时，使用同一组 `--config` 和 `--port`，不要扫描端口或把凭据复制到另一台机器。Python 脚本直连 `127.0.0.1`，不走代理、Cookie 或浏览器。公开查询不发送凭据。
 
 普通 GET 无请求体；普通 POST 和 PATCH 要有 `Content-Type: application/json` 和 JSON **对象**，无业务参数时用 `{}`。账号删除无请求体；撤销网关设备的 DELETE 需要 `{"id":"…"}`。路径 ID 逐段百分号编码，例如 `@native` → `%40native`。时间范围用 Unix 秒，查询值按 URL 编码。例子从本 Skill 目录运行；端口需改成**明确授权的实例**，不把凭据写入命令行或输出：
 
@@ -25,24 +25,34 @@ python3 -B scripts/emp.py GET '/api/accounts/%40native/quota-history?range=1d' -
 python3 -B scripts/emp.py --port 4311 GET /api/instance --pick /product --pick /version --pick /management
 ```
 
-- 确认 `product` 为 `EMP`，`management.version` 为 1，`base_path` 为 `/api/management/v1`，并核对 `capabilities`。这是能力发现，不是实例身份证明，也不是该应用已有的权限。旧版可能对匿名查询返回 401 或 404，不能据此判断订阅掉线。
-- 首次授权由用户在 **设置 → 通用 → 应用授权** 完成。管理令牌只显示一次；应用应放入自己的凭据存储。网关设备 Key 用于推理和独立计量，不是管理令牌。撤销其中一个不会撤销另一个。
-- 仅在用户要求启动时用 `EMP serve --shared`，同配置会复用已有服务，不新开启 Codex 接管，不打印登录链接。需要用户本人登录授权时可显式加 `--open-browser`，与托盘打开一样会更新管理会话。不要把 `POST /api/management/open` 或授权管理当作应用权限，不要为完成查询自动启动或退出共享服务。
+确认 `product` 为 `EMP`。管理 v1 的 `capabilities` 表示端点能力，不等于调用者权限。`management.authorization` 为 `emp_key` 表示支持统一 Key。旧版的 `webui` 不能据此当作支持统一 Key。只在用户要求启动时用 `EMP serve --shared`，它复用同配置实例，不打开网页、不新开启 Codex 接管。关闭客户端不等于退出共享 Core。
 
-用应用已持有的私有令牌文件查询，不在命令行中传令牌内容：
+### 同一用户的可信本机客户端
+
+直接使用 `Client(config=path, port=port)`。脚本会以子进程调用可信的 `EMP session --json`，捕获而不打印结果。可用 `emp_bin` 指定程序路径。GUI 或 TUI 可复用同样的机制：核对返回的 `origin`，只向这个本机地址发送 `X-EMP-Session`，值取自 `session`，按 `expires_in` 秒在内存复用。不要解析内部状态文件，不把会话交给模型、网页或插件。失效后重新获取，不自动重发原请求。
+
+### 指定 EMP Key
+
+不需要调用 CLI。用 `Client(port=port, token=key)` 或下列方式；不把 Key 写进参数、日志或 URL。原生客户端用单个 `Authorization: Bearer <EMP Key>`，不要再附加管理会话。被拒时核对权限、端口及撤销状态，不切换凭据。
 
 ```sh
-python3 -B scripts/emp.py --port 4311 --token-file /path/to/private-token GET /api/management/v1/services --pick /revision
-python3 -B scripts/emp.py --port 4311 --token-file /path/to/private-token GET /api/management/v1/models
+python3 -B scripts/emp.py --port 4311 --key-file /path/to/private-key GET /v1/models
+python3 -B scripts/emp.py --port 4311 --key-file /path/to/private-key GET /api/management/v1/services --pick /revision
 ```
 
-在 Python 中使用 `Client(port=port, token=token)`。服务和模型分别需要 `services.read`、`models.read`。401 先核对实例和应用令牌，403 核对权限或服务是否可编辑；不要用管理员重试被拒的操作。
+- 上面的第一条可用任一新 Key，第二条需要管理权限。两种接入方式都能用 `GET /v1/models` 选取模型 ID，用 `POST /v1/responses` 调用模型。本机能读目录不代表有推理权限。只有用户要求实测时才发推理请求，可能消耗额度。
+- 仅本机操作者可通过 `GET /api/keys` 查看元数据。若返回 `unavailable_store`，列表不完整：`keys` 表示 EMP Key 不可读，`legacy` 表示旧授权不可读。另一类仍可查看和撤销，不能据此判断所有授权都已撤销。
+- 创建或撤销前需用户明确授权。用 `POST /api/keys` 创建，默认 `permission` 为 `model`。授予 `management_and_model` 前告知用户：允许迁移时，客户端可自行导出登录凭据和 API 密钥，撤销 EMP Key 不会使已导出的凭据失效。
+- 可选 `name` 只是备注。新密钥仅在创建响应的 `api_key` 中出现一次；使用 WebUI 或可信客户端直接存入私有凭据存储，命令行只显示元数据。撤销用 `DELETE /api/keys` 和 `{"id":"…"}`，不按名称匹配。
+- 旧管理令牌仅按原 `scopes` 访问管理 v1，`--token-file` 仍可用。网关设备 Key 和 Codex 本地 Key 没有因此获得管理权限。
 
-写入还需 `external_services.write`。先读服务取得 `instance` 和 `revision`。创建用 `POST /api/management/v1/external-services`，修改用 `PATCH /api/management/v1/external-services/{id}`，带上这两个字段。修改只传变化项，不带管理员的 `draft_changes`。改变地址或认证模式时需提供新 Key，不能读回原 Key。省略 `models` 会保留现有模型；提供数组会替换这一服务的模型清单，空数组会清空。改单个模型时先读模型列表，按 `service_id` 保留其余条目，只提交契约允许的字段。订阅登录、CPA 等非可编辑服务留在 EMP 处理。
+### 只改普通外部服务
+
+用 `GET /api/management/v1/services` 取得 `instance` 和 `revision`。创建用 `POST /api/management/v1/external-services`，修改用 `PATCH /api/management/v1/external-services/{id}`，带上这两个字段。修改只传变化项，不带管理员的 `draft_changes`。改变地址或认证模式时需提供新上游 Key，不能读回原 Key。省略 `models` 会保留现有模型；提供数组会替换这一服务的模型清单，空数组会清空。改单个模型时先读 `GET /api/management/v1/models`，按 `service_id` 保留其余条目，只提交契约允许的字段。订阅登录、CPA 等不适用此接口。
 
 ## 管理员写配置：先读现在，再改一处
 
-脚本不传应用令牌时使用本机操作者身份。`Client.request` 返回 `(HTTP 状态, JSON 值)`。非 2xx 抛出 `ApiError`，读取 `.status`、`.code`，不要输出原始 `.payload`。流或文件用 `with api.open(method, path, body, accept=...) as response:`。
+`Client.request` 返回 `(HTTP 状态, JSON 值)`。非 2xx 抛出 `ApiError`，读取 `.status`、`.code`，不要输出原始 `.payload`。流或文件用 `with api.open(method, path, body, accept=...) as response:`。
 
 配置是全量可编辑视图，不是 JSON Merge Patch。直接传 `{"language":"zh-CN"}` 既无版本戳，又不能表达“保留其余配置”。语言、目录上下文等有专用操作时用专用接口。下面的示例只适用于已获授权的模型改名。先明确配置文件绝对路径、端口、模型 ID 和新名称；不指定就退出，不回退到默认实例。
 
@@ -91,7 +101,7 @@ PY
 
 - `GET /api/accounts/events` 是持续 SSE，事件提示重新读快照，不是其完整内容。关闭不再使用的连接；有 4 个并发席位，空闲保活是 `: keep-alive`，`emp-exiting` 表示即将退出。该流没有恢复游标或历史重放；重连后先补读快照。
 - `GET /api/calls` 或 `GET /api/usage?lifetime=true&account_id=%40native` 可用 **精确**的 `Accept: text/event-stream`。进度事件 `progress` 用 completed/total，`result` 成功，`error` 失败；HTTP 200 或连接关闭本身不证明报表成功。普通用量请求不启用 SSE；生涯模式需恰一个 owner 或 account_id，不用 account 别名。
-- 迁移文件导出先 `POST /api/migration/export/confirm {}`，然后在 60 秒内向同一实例提交确认码和至少 12 个 UTF-8 字节的导出密码。带 selections 返回 JSON Base64 bundle，不带返回二进制。导入首选 decode → preview → import；预览令牌临时且绑定管理会话。只有授权后才导出/导入或使用 LAN 传输。
+- 迁移文件导出先 `POST /api/migration/export/confirm {}`，然后在 60 秒内向同一实例提交确认码和至少 12 个 UTF-8 字节的导出密码。带 selections 返回 JSON Base64 bundle，不带返回二进制。导入首选 decode → preview → import；确认码和预览令牌临时有效，且与发起操作的管理身份绑定。只有授权后才导出/导入或使用 LAN 传输。
 - API 通常返回 `{"error":{"message":"…","code":"…"}}`；code、origin、type 不是所有错误都有。区分管理 401、团队/上游身份问题、409 版本或代次冲突、503 `updating`，订阅容量或更新暂停时看 Retry-After。带正文的调用可读到 X-EMP-Feedback-Ref，不能因没有此 header 判定“无故障”。恢复模式使用 `{"error":"错误码"}`，集成命令也可能返回带 error 的完整状态摘要。
 
 本契约按 Core HTTP 路由、处理器和 WebUI/官方模组面板映射整理；动态扩展 `/api/module-runtime/{module_id}/{*path}` 不代表通用管理端点；仅已登记的活动非 Team 模组路径与方法可调用，鉴权由模组声明，细节见契约 `x-emp-dynamic-extensions`。没有列出兼容别名、`/v1`、资产、VPS 路由和 Core↔模组回调。配置大对象、诊断明细、部分团队转发回复和运行时错误可包含未列出的字段，应兼容读取。

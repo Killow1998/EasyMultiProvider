@@ -69,7 +69,10 @@ impl PageRead {
                     )
                 });
                 match proof {
-                    Some(proof) => reply.with_header(crate::lifecycle::instance::PROOF, proof),
+                    Some(proof) => {
+                        let _ = state.sessions.refresh_expired(crate::util::system_now());
+                        reply.with_header(crate::lifecycle::instance::PROOF, proof)
+                    }
                     None => reply,
                 }
             }

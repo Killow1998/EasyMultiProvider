@@ -225,6 +225,55 @@ fn account_stream_snapshot_heartbeat_and_quit_match_while_updates_drain() {
 }
 
 #[test]
+fn management_key_can_subscribe_to_account_events_until_revoked() {
+    use crate::services::emp_keys::Permission;
+
+    Fixture::new().run_wire(async |fixture, address| {
+        let state = &fixture.server.state;
+        let issued = state
+            .backend
+            .emp_keys
+            .issue(None, Permission::ManagementAndModel)
+            .unwrap();
+        let issued = serde_json::to_value(issued).unwrap();
+        let authorization = format!(
+            "Authorization: Bearer {}",
+            issued["api_key"].as_str().unwrap()
+        );
+        let wire = request(
+            fixture.port(),
+            "GET",
+            ACCOUNT_EVENTS,
+            &[&authorization],
+            b"",
+        );
+        let mut stream = Stream::open(address, &wire, "no-store").await;
+        account_snapshot(&mut stream).await;
+        state.backend.management_events.publish(Change::Integration);
+        assert_eq!(
+            stream.next(wire_timeout().duration()).await.as_deref(),
+            Some("event: integration-updated\ndata: {}\n\n")
+        );
+        let body = json!({"id":issued["key"]["id"]}).to_string();
+        let delete = request(
+            fixture.port(),
+            "DELETE",
+            "/api/keys",
+            &[
+                &fixture.session(),
+                "Content-Type: application/json",
+                &format!("Content-Length: {}", body.len()),
+            ],
+            body.as_bytes(),
+        );
+        assert_status(&exchange_wire(address, &delete, false).await, 200);
+        state.backend.management_events.publish(Change::Integration);
+        assert!(stream.next(wire_timeout().duration()).await.is_none());
+        assert_entry_error(address, &wire, 401).await;
+    });
+}
+
+#[test]
 fn account_stream_disconnect_releases_subscription_without_another_event() {
     Fixture::new().run_wire(async |fixture, address| {
         let state = &fixture.server.state;

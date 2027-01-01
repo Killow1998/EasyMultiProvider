@@ -55,6 +55,7 @@ pub(crate) struct Request<'a> {
 #[derive(Clone)]
 pub(crate) struct RequestSource {
     pub(crate) caller: Option<crate::modules::identity::Caller>,
+    pub(crate) socket_credential: Option<crate::http::auth::SocketCredential>,
     pub(crate) peer: Option<std::net::IpAddr>,
     pub(crate) delegation: Option<crate::modules::identity::CallerDelegation>,
     pub(crate) aero_lease: Option<crate::modules::identity::CallLease>,
@@ -68,7 +69,11 @@ impl<'a> Request<'a> {
             .skip(1)
             .filter_map(|line| line.split_once(':'))
             .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
-            .filter(|(name, _)| !reserved_source_header(name))
+            .filter(|(name, _)| {
+                !reserved_source_header(name)
+                    && !name.eq_ignore_ascii_case(crate::http::auth::SESSION_HEADER)
+                    && !name.eq_ignore_ascii_case(crate::http::auth::BOOTSTRAP_HEADER)
+            })
             .collect();
         if let Some(source) = self.source {
             if let Some(delegation) = &source.delegation {

@@ -70,11 +70,10 @@ executable's version even when the service is stopped.
 - Run `EMP serve` in a terminal to keep the service in the foreground. The
   one-time sign-in URL it prints is private. The existing Codex startup
   preference applies.
-- For a shared installation, run `EMP serve --shared --open-browser` when
-  the user wants to authorize an application. For later starts,
-  `EMP serve --shared` works without a browser. Neither prints a sign-in
-  URL or newly enables Codex integration. Existing integration leases still
-  follow normal recovery. The shared mode doesn't change saved preferences.
+- For a shared installation, run `EMP serve --shared`. Add `--open-browser`
+  only if you want the WebUI. Neither command prints a sign-in URL or newly
+  enables Codex integration. Existing integration leases follow normal recovery.
+  Shared mode does not change saved preferences.
 
 If the matching instance already owns the configuration, a second shared
 launch verifies it and exits successfully. Otherwise the new service stays in
@@ -84,13 +83,15 @@ unrelated listener or configuration isn't reused.
 To sign in after starting without a browser, run
 `EMP serve --shared --open-browser` with the same options. The
 running Core opens the sign-in link itself, just like the tray action. This
-explicit sign-in rotates the WebUI session, not app grants or device keys.
-Use `--shared` without `--open-browser` for routine starts.
+explicit sign-in rotates the browser session, not EMP Keys or device keys.
 
-The built-in queries are for the local operator. Software integrating with EMP
-should use a separate [application authorization](shared-management-api.md),
-not the operator's session or stdout. For inference give each client a
-[named device key](gateway.md#devices-and-usage).
+## Connect a native client
+
+A trusted local GUI or TUI can capture `EMP session --json` over a private
+pipe with the same instance options. Its output includes a management
+credential. Do not print or log it. Use the returned session for both
+management and model calls. A client that accepts a Bearer credential can
+instead use an EMP Key. [Connection examples and permissions](shared-management-api.md)
 
 ## Storage and uninstall
 

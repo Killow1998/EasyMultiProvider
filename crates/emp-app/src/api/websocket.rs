@@ -31,6 +31,7 @@ mod native_socket;
 pub(crate) mod socket;
 use socket::{ClientRequest, Downstream, DownstreamEvent};
 
+use crate::http::auth::SocketCredential;
 use native_socket::{NativeSession, NativeTurnResult, native_stream_error_value};
 
 /// The downstream sender owns delivery evidence; upstream accounting is separate.
@@ -39,6 +40,7 @@ pub(crate) struct ObservedWebSocket<'a> {
     pub(crate) observation: &'a mut RequestObservation,
     control: Option<std::sync::Arc<control::Control>>,
     last_response_id: &'a mut Option<String>,
+    credential: Option<&'a SocketCredential>,
     codex: bool,
 }
 impl ObservedWebSocket<'_> {
@@ -258,6 +260,9 @@ async fn responses_turns(
     let mut last_response_id = None;
     let incoming = request.incoming();
     let codex = crate::services::events::codex_client(&incoming);
+    let credential = request
+        .source
+        .and_then(|source| source.socket_credential.as_ref());
     loop {
         let next = match native_session.pending_request.pop() {
             Some(text) => Some(text),
@@ -297,16 +302,23 @@ async fn responses_turns(
         let Some(ClientRequest(text, _request_budget)) = next else {
             return;
         };
-        if request
+        let denial = if let Some(credential) = credential {
+            credential.command_denial(state)
+        } else if request
             .source
             .and_then(|source| source.caller.as_ref())
-            .is_some_and(|caller| caller.used_device_key)
-            && block_in_place(|| {
+            .is_some_and(|caller| caller.uses_caller_key)
+        {
+            block_in_place(|| {
                 crate::http::auth::proxy_identity(request, state, crate::util::system_now(), None)
                     .is_none()
+                    .then_some("caller key was revoked")
             })
-        {
-            websocket.close(1008, "device key was revoked").await;
+        } else {
+            None
+        };
+        if let Some(reason) = denial {
+            websocket.close(1008, reason).await;
             return;
         }
         if state.lifecycle.admission.is_quiescing() {
@@ -363,6 +375,7 @@ async fn responses_turns(
             observation: &mut observation,
             control: None,
             last_response_id: &mut last_response_id,
+            credential,
         };
         websocket.observation.phase(Phase::ReadBody);
         let Some(work) = state.lifecycle.updates().enter() else {

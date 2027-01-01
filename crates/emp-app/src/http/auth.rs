@@ -1,15 +1,16 @@
-pub(crate) use crate::server::http::management::{same_origin, session_header_value};
+pub(crate) use crate::server::http::management::session_header_value;
 pub(crate) use crate::server::http::proxy::proxy_identity;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use emp_state::WebSession;
-use emp_state::load_or_create_web_session;
+use emp_state::web_session::create_web_session;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 pub(crate) const BOOTSTRAP_LIFETIME_SECONDS: f64 = 10.0 * 60.0;
 
@@ -51,7 +52,6 @@ impl BootstrapToken {
 
 struct ExportConfirmation {
     token: String,
-    session_token: String,
     operation: &'static str,
     expires_at: f64,
 }
@@ -59,7 +59,7 @@ struct ExportConfirmation {
 pub(crate) struct SessionStore {
     pub(crate) session: Mutex<WebSession>,
     pub(crate) path: PathBuf,
-    export_confirmation: Mutex<Option<ExportConfirmation>>,
+    export_confirmation: Mutex<HashMap<String, ExportConfirmation>>,
 }
 
 impl SessionStore {
@@ -67,7 +67,7 @@ impl SessionStore {
         Self {
             session: Mutex::new(session),
             path,
-            export_confirmation: Mutex::new(None),
+            export_confirmation: Mutex::default(),
         }
     }
 
@@ -84,62 +84,50 @@ impl SessionStore {
     /// A successful bootstrap persists a fresh token and invalidates earlier browser sessions.
     pub(crate) fn rotate(&self, now: f64) -> Option<(String, u64)> {
         let mut session = self.session.lock().ok()?;
-        let backup = self.path.with_extension("rotating");
-        let had_previous = match std::fs::rename(&self.path, &backup) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => return None,
-        };
-        let rotated = match load_or_create_web_session(&self.path, now) {
-            Ok(rotated) if rotated.is_active_at(now) => rotated,
-            _ => {
-                if had_previous {
-                    let _ = std::fs::rename(&backup, &self.path);
-                }
-                return None;
-            }
-        };
-        if had_previous {
-            let _ = std::fs::remove_file(&backup);
-        }
-        *session = rotated;
-        if let Ok(mut confirmation) = self.export_confirmation.lock() {
-            *confirmation = None;
-        }
+        *session = create_web_session(&self.path, now).ok()?;
         Some((
             session.token().to_owned(),
             session.remaining_seconds_at(now),
         ))
     }
 
+    pub(crate) fn refresh_expired(&self, now: f64) -> Option<()> {
+        let mut session = self.session.lock().ok()?;
+        if !session.is_active_at(now) {
+            *session = create_web_session(&self.path, now).ok()?;
+        }
+        Some(())
+    }
+
     pub(crate) fn issue_export_confirmation(
         &self,
+        identity: &str,
         operation: &'static str,
         now: f64,
     ) -> Option<String> {
         if !now.is_finite() {
             return None;
         }
-        let session = self.session.lock().ok()?;
-        if !session.is_active_at(now) {
-            return None;
-        }
         let mut random = [0_u8; 32];
         getrandom::getrandom(&mut random).ok()?;
         let token = URL_SAFE_NO_PAD.encode(random);
         let mut confirmation = self.export_confirmation.lock().ok()?;
-        *confirmation = Some(ExportConfirmation {
-            token: token.clone(),
-            session_token: session.token().to_owned(),
-            operation,
-            expires_at: now + EXPORT_CONFIRMATION_LIFETIME_SECONDS,
-        });
+        confirmation.retain(|_, pending| now < pending.expires_at);
+        confirmation.insert(
+            identity.to_owned(),
+            ExportConfirmation {
+                token: token.clone(),
+                operation,
+                expires_at: now + EXPORT_CONFIRMATION_LIFETIME_SECONDS,
+            },
+        );
         Some(token)
     }
 
     /// Any presented value consumes the confirmation, including an incorrect guess or replay.
     pub(crate) fn consume_export_confirmation(
         &self,
+        identity: &str,
         supplied: &str,
         operation: &str,
         now: f64,
@@ -147,25 +135,36 @@ impl SessionStore {
         if !now.is_finite() {
             return false;
         }
-        let Ok(session) = self.session.lock() else {
-            return false;
-        };
-        if !session.is_active_at(now) {
-            return false;
-        }
         let Ok(mut confirmation) = self.export_confirmation.lock() else {
             return false;
         };
-        let Some(pending) = confirmation.take() else {
+        confirmation.retain(|_, pending| now < pending.expires_at);
+        let Some(pending) = confirmation.remove(identity) else {
             return false;
         };
         let token_matches = constant_time_eq(supplied.as_bytes(), pending.token.as_bytes());
-        let session_matches =
-            constant_time_eq(session.token().as_bytes(), pending.session_token.as_bytes());
-        token_matches
-            && session_matches
-            && operation == pending.operation
-            && now < pending.expires_at
+        token_matches && operation == pending.operation
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum SocketCredential {
+    Session(Arc<str>),
+    Key(uuid::Uuid),
+}
+
+impl SocketCredential {
+    pub(crate) fn command_denial(&self, state: &crate::app::ServerState) -> Option<&'static str> {
+        tokio::task::block_in_place(|| self.denial(state, crate::util::system_now()))
+    }
+
+    pub(crate) fn denial(&self, state: &crate::app::ServerState, now: f64) -> Option<&'static str> {
+        match self {
+            Self::Session(token) => (!state.sessions.contains(Some(token), now))
+                .then_some("local session is no longer valid"),
+            Self::Key(id) => (!state.backend.emp_keys.has_model_identity(*id))
+                .then_some("caller key was revoked"),
+        }
     }
 }
 

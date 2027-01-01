@@ -1,6 +1,7 @@
 use super::{
     body::JsonBody,
     error::{EntryError, HttpReply, no_response},
+    management::ManagementSession,
     proxy::{AdmittedCallback, RequestAccess, request_source, require_proxy},
     raw_head,
     stream::{BodyOutput, InferencePeer, StreamConnection},
@@ -8,10 +9,7 @@ use super::{
 use crate::{
     api::{compact, images, responses, search},
     app::ServerState,
-    http::{
-        auth::same_origin,
-        request::{Request, RequestMethod},
-    },
+    http::request::{Request, RequestMethod},
     modules::{backend, decision},
     server::{connection::ConnectionContext, run_blocking},
     services::observation::request::{Phase, RequestObservation},
@@ -122,12 +120,9 @@ impl InferenceRoute {
         }
         if let Some(observation) = observation {
             if matches!(self, Self::Responses)
-                && same_origin(request, state.port)
-                && state
-                    .sessions
-                    .contains(request.session_token().as_deref(), now)
                 && let Some(kind) = request.header("x-emp-probe")
                 && emp_domain::MODEL_TEST_OPERATIONS.contains(&kind)
+                && ManagementSession::require(request, state, now).is_ok()
             {
                 observation.probe(kind);
             }

@@ -121,7 +121,7 @@ image-MCP override and otherwise version 3 for older EMP readers.
 
 | ID | Owner | Phases / transition triggers | Representation and boundary |
 |---|---|---|---|
-| I01 | [Web session](../crates/emp-storage/src/web_session.rs), [gateway key](../crates/emp-storage/src/gateway_key.rs) | Bootstrap claim → management session; gateway credential → request authorization | I. Management authorization, gateway access and upstream login are distinct identities. |
+| I01 | [Web session](../crates/emp-storage/src/web_session.rs), [EMP Keys](../crates/emp-app/src/services/emp_keys.rs), [gateway key](../crates/emp-storage/src/gateway_key.rs) | Local session or EMP Key → request authorization | I. Management access is explicit. Gateway and Codex local keys never grant it. Upstream sign-in is separate. |
 | I02 | [Login credentials](../crates/emp-app/src/services/native_login/credentials.rs), [login service](../crates/emp-app/src/services/native_login.rs) | Subscription / user API key / EMP Local Key → explicit replacement → configuration update → runtime restart required | M. Keep/remove Other is an explicit action; changing login must not erase usage identity. |
 | I03 | [Login session](../crates/emp-app/src/services/native_login.rs) | Idle → Pending → Completed / Failed / Cancelled; start again → Pending | E after this audit. Native and Other each own a session. Repeated status reads do not start login. |
 | I04 | [Official login helper](../crates/emp-codex/src/quota/process/subscription_login.rs) | Start child → publish browser/device challenge → collect result → cancel/drop child | M. Helper completion precedes credential installation; the service owns installation. |
@@ -133,10 +133,13 @@ image-MCP override and otherwise version 3 for older EMP readers.
 | I10 | [Image routing](../crates/emp-app/src/services/native/images/routing.rs), [affinity](../crates/emp-app/src/services/native/images/routing/affinity.rs) | Select image account → bind turn → reuse / reject unavailable destination | I. The account supplying image quota is not necessarily the Runtime's login account. |
 
 Session rotation persists the replacement before discarding the current
-in-memory session, retaining existing logins if persistence fails. Gateway
-credentials authorize forwarded API clients, while browser management requires
-its origin-scoped session; credential export consumes a confirmation issued
-by a separate request.
+in-memory session, retaining existing logins if persistence fails. A trusted same-user client can reuse the current session via the CLI. The
+instance proof contains no session credential. Explicit EMP Keys default to
+model calls; management access is optional. The Core keeps old management
+tokens separate and honors their original scopes. Revoking a Key or rotating
+or expiring a local session stops new calls and commands on that identity's
+open WebSockets. Work already admitted can finish. Credential exports use
+one-time confirmations; each management identity has its own pending code.
 Tray Reopen issues a fresh single-use link without persisting another
 credential or making the initial ten-minute startup link reusable.
 

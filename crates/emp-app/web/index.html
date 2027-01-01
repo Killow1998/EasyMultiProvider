@@ -130,7 +130,7 @@
 <script src="/assets/management-events.js"></script>
 <script src="/assets/quota-display.js"></script>
 <script src="/assets/context-help.js"></script><script src="/assets/config-draft.js"></script>
-<script src="/assets/settings.js"></script><script src="/assets/copy-storage.js"></script><script src="/assets/storage.js"></script><script src="/assets/copy-grants.js"></script><script src="/assets/management-grants.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
+<script src="/assets/settings.js"></script><script src="/assets/copy-storage.js"></script><script src="/assets/storage.js"></script><script src="/assets/copy-keys.js"></script><script src="/assets/emp-keys.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
 <script src="/assets/collaboration-comparison.js"></script>
 <script src="/assets/module-panel.js"></script>
 <script src="/assets/routing-settings.js"></script>
@@ -247,9 +247,9 @@ const moduleBackgrounds = createModuleBackgrounds({
   rememberNotices:entries => notifications.remember(entries), showNotice:(...args) => notifications.show(...args),
   withdrawNotice:id => notifications.withdraw(id)
 });
-const managementGrants = createManagementGrants({api, openModal, setModalSubmit, $, esc, tr, copyText});
+const empKeys = createEmpKeys({api, openModal, setModalSubmit, $, esc, tr, copyText});
 const storage = createStorage({api, openModal, $, esc, tr, copyText, notice, language:() => language});
-const settings = createSettings({api, notice, uiIcon, modules:moduleSettings, quotaDisplay, draftFor, openModal, $, esc, t, tr, help:shadowHelp, contextHelp, openAppIcon:back=>appIcon.open(back), openManagementGrants:managementGrants.open, openStorage:storage.open, presentationOptions:quotaChoice => presentationSettingsHtml(quotaChoice), collaborationHelp:collaborationComparison, feedbackSettings:() => feedback.toggleHtml(shadowHelp)});
+const settings = createSettings({api, notice, uiIcon, modules:moduleSettings, quotaDisplay, draftFor, openModal, $, esc, t, tr, help:shadowHelp, contextHelp, openAppIcon:back=>appIcon.open(back), openEmpKeys:empKeys.open, openStorage:storage.open, presentationOptions:quotaChoice => presentationSettingsHtml(quotaChoice), collaborationHelp:collaborationComparison, feedbackSettings:() => feedback.toggleHtml(shadowHelp)});
 const {open:openSettings, toggle:toggleSetting} = settings;
 function selectableServiceState() {
   return {...state, accounts:(state.accounts || []).filter(account => !(account.team_shared && account.duplicate))};

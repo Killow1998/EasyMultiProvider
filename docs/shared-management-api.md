@@ -4,45 +4,54 @@ An application can use the same EMP Core and configuration as the user's EMP Web
 
 If EMP is already running, use that instance. If it is not installed, ask the user before offering the official installer. Let EMP handle its own updates. Closing or uninstalling one client should not stop or remove a Core other apps may still be using.
 
-## Find and authorize the Core
+## Connect without opening a browser
 
-Use a user-configured loopback URL (default: `http://127.0.0.1:4200`). If the user runs EMP with a different `--config` or `--port`, use that instance's URL and authorize the application there. Do not start another Core at an arbitrary port when the configured listener does not identify itself as EMP.
+Use the running Core. If the user wants to start it headlessly, run `EMP serve --shared` with the chosen `--config` and `--port`. This reuses an existing instance for the same configuration and does not newly enable Codex integration. A client that only wants to query EMP should not start a second instance.
 
-```sh
-curl --fail --silent --show-error http://127.0.0.1:4200/api/instance
-```
+### Trusted local GUI or TUI
 
-`GET /api/instance` does not require a token. The following response uses an illustrative product version:
+Run the user's trusted EMP executable as the same OS user. Start `EMP session --json` as a child process with a **private stdout pipe**, not an interactive terminal or log. Pass the same configuration and port overrides as the shared Core. EMP verifies the instance before returning:
 
-```json
-{
-  "product": "EMP",
-  "version": "1.2.3",
-  "skill": "/skill/SKILL.md",
-  "management": {
-    "version": 1,
-    "base_path": "/api/management/v1",
-    "capabilities": ["services.read", "models.read", "external_services.write"],
-    "authorization": "webui"
-  }
-}
-```
+| Field | Use |
+| --- | --- |
+| `origin` | The verified loopback origin, e.g. `http://127.0.0.1:4200`. |
+| `session` | Use as the `X-EMP-Session` header on this origin only. Keep it in memory. |
+| `expires_in` | Remaining lifetime in seconds. Request a fresh session on expiry. |
 
-The optional `skill` path points to the [management guide](cli.md#read-the-management-skill) on this same loopback origin. Read it without a token.
+This is the local operator's authority. No Key, browser sign-in, Gateway module or private file parser is needed. Keep the session in the trusted client process, not in model prompts, plugins or an embedded website. A browser sign-in can invalidate the previous session. Obtain a fresh one on an authentication failure; verify the outcome before repeating a write.
 
-Check `product` and `management.version`, and use only advertised permissions. Product version is informational. `/healthz` still reports the existing health response; it is not the management protocol. If discovery is absent, prompt the user to open or update EMP. If the user wants an application to start the shared Core, the local command is `EMP serve --shared`, with any user-selected `--config` and `--port`. The user can add `--open-browser` for initial authorization. Shared startup does not newly enable Codex integration and does not provide the browser bootstrap link to the application.
+### Clients that take an API key
 
-In EMP WebUI, open **Settings → General → App authorizations**, select **Authorize an app**, then name the app and choose the permissions it needs. Copy the displayed token to the application. EMP shows it only at creation; later it lists only the name, ID and permissions. Store it in the app's OS credential store and send it as `Authorization: Bearer <management token>`. Do not put it in a URL, log it, forward it to the model provider, or try to read the WebUI session. Bearer requests and browser-session authentication must not be combined.
+In **Settings → General → EMP Keys**, create a Key and copy it to the client's credential store. The note is optional and is not used for authentication. The secret is shown only at creation.
 
-A grant survives EMP restart and browser session rotation. To rotate one app, create a replacement, update that app, and revoke the old grant in the same page. Revocation stops acceptance of new requests using that token; requests already admitted can finish. Other grants, WebUI access and device Gateway Keys are independent.
+| Permission | Model API | Management API |
+| --- | --- | --- |
+| Model calls only (default) | Yes | No |
+| Management and model calls | Yes | Yes |
 
-For inference, use one [named Gateway device key](gateway.md#devices-and-usage) per app, even for two apps on the same computer. Send that key to the inference endpoint (for example, `POST /v1/responses`) and pass the selected EMP model ID as `model`. Use EMP WebUI's Gateway controls to see the device's usage or revoke its key. A management token does not authorize model calls, and the Gateway Key does not authorize this API. To add, renew or restore a subscription login, use EMP's existing WebUI. Applications never receive subscription credentials, administrative sessions, Gateway Keys, stored provider Keys, or private file paths from this interface.
+Only grant management access to trusted clients. In addition to changing settings, a client can export saved logins and provider API keys when migration is allowed. It can request the export confirmation itself. Revoking the EMP Key does not invalidate credentials already exported.
+
+Use `Authorization: Bearer <EMP Key>` instead of `X-EMP-Session`. For an inference-only SDK, use a model-only Key and set the base URL to the Core origin plus `/v1`. Do not forward an EMP Key to a model provider. [Device Gateway](gateway.md#devices-and-usage) remains optional for separate device usage tracking. Neither its keys nor the Codex local key gain management access.
+
+### Using the connection
+
+Send requests directly to the chosen loopback origin, without a proxy or redirects. Do not combine credentials. Native clients can omit `Origin`; cross-origin browser requests are not supported.
+
+1. Read `GET /api/instance` without credentials to check `product: "EMP"`. The optional `skill` path points to the bundled guide. Discovery is not proof of ownership. Check `management.authorization` for `emp_key` before using a unified Key; older releases reported `webui`.
+2. Use the [management API](../skills/emp-management/references/operations.md) to implement settings in your own interface. For basic service edits, the smaller [v1 API](#management-v1) avoids replacing a full configuration. Read `management.version`, `base_path` and `capabilities` to discover this subset.
+3. Use `GET /v1/models` for the inference catalog. Pass a returned model ID as `model` to `POST /v1/responses` with your `input`. The same local session or management Key works on both paths.
+
+Only the local operator session can manage Keys or ask EMP to open the browser. List metadata with `GET /api/keys`. If one store cannot be read, the response names it in `unavailable_store` (`keys` or `legacy`). The list is then partial: you can still revoke entries in the readable store. If both stores are unavailable, the request returns 503.
+
+To create a Key, send `POST /api/keys` with `{}` for model access or `{"name":"My client","permission":"management_and_model"}` for both. Store the one-time `api_key` value privately. Use the returned `key.id`, not its name, in `DELETE /api/keys` with `{"id":"…"}`. Revocation stops new requests without revoking other clients' credentials.
+
+Existing management tokens retain only their original v1 permissions. They appear in the Key list for revocation, but cannot call models. To migrate, configure and verify a new Key before revoking the old token.
 
 ## Management v1
 
-The routes below are relative to `management.base_path`. Use the local Core URL, JSON bodies with `Content-Type: application/json`, and the bearer header on each request. Native clients can omit `Origin`; cross-origin browser requests are not supported.
+These routes are relative to `management.base_path` (`/api/management/v1`). Use JSON with `Content-Type: application/json` for writes. The scope column applies only to old management tokens.
 
-| Method and path | Required permission | Result |
+| Method and path | Legacy scope | Result |
 | --- | --- | --- |
 | `GET /services` | `services.read` | `{instance, revision, services}` |
 | `GET /models` | `models.read` | `{models}` |
@@ -55,7 +64,7 @@ Each model has `id`, `kind`, `service_id` (or `null`) and `available`. Configure
 
 ### Add or edit an external service
 
-First read `/services` with a `services.read` grant and retain its `instance` and `revision`. Send both back in the write. The write permission does not imply read permissions; when an app edits services it normally requests `services.read` as well, and `models.read` if it needs to load existing models.
+Read `/services` first and retain its `instance` and `revision`. Send both back in the write. Refresh the pair before the next edit.
 
 Example `POST /external-services` body (`instance`, `revision`, URL and key are illustrative):
 
@@ -85,12 +94,10 @@ Errors use `{ "error": { "message": "…", "code": "…" } }`. Handle by status 
 
 | Status or code | Action |
 | --- | --- |
-| `401 management_token_invalid` | Ask the user to authorize the app or use the replacement token. |
-| `403 management_scope_required` | Ask the user to issue a grant with the missing permission. |
+| `401 management_token_invalid` | Check the instance and whether the Key was revoked. |
+| `403 management_scope_required` | The supplied credential does not permit this operation. Do not switch identities automatically. |
 | `403 management_origin_rejected` | Check that the app is using the instance's direct loopback URL. |
 | `403 external_service_not_editable` | Open the service in EMP. |
 | `409 config_revision_conflict` | Read the current state and reapply the intended change; do not resend the old snapshot blindly. A restart also requires reading a fresh revision. |
 | `409 external_service_exists` | Read the existing service. Use its ID with `PATCH` only if it is the service the user meant to edit. |
 | `400 replacement_key_required` | Ask for the provider key to use with the changed connection. |
-
-The grant-management routes used by EMP WebUI are not part of this third-party API. Managing grants, exporting credentials, saving the entire Core configuration, integration changes and stopping EMP remain local administrative operations.

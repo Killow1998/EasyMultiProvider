@@ -1,6 +1,8 @@
 # EMP gateway API
 
-Install and enable **Device Gateway** from **Modules**, then open its settings to
+For a local app, [connect directly to Core](shared-management-api.md) using a local session or an EMP Key. You do not need this module.
+
+For device access and usage tracking, install and enable **Device Gateway** from **Modules**, then open its settings to
 copy the API base URL and EMP Gateway Key. API clients send
 `Authorization: Bearer <EMP_GATEWAY_KEY>`.
 For another computer, use the address exposed by your port forward.

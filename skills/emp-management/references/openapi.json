@@ -3,7 +3,7 @@
   "info": {
     "title": "EMP Management API",
     "version": "0.17.0",
-    "description": "EMP Core 0.17.x 已有管理员接口，以及按能力发现的共享 Core 管理 v1 扩展。不能仅凭 EMP 产品版本（包括已发布的 0.17.2）判断共享接口可用；先以 GET /api/instance 的 product、management.version 和 capabilities 为准。管理会话、独立应用授权与 /v1 推理凭据不同。声明的范围不含推理、静态资产、Core 与模组私有回调或团队 VPS API。未知扩展字段和发布时可变的诊断结构应兼容读取。见 operations.md 的操作说明。"
+    "description": "在本机通过 EMP CLI 会话或具备管理权限的 EMP Key 操作 Core。以 GET /api/instance 的 management.authorization 和 capabilities 判断接入方式。管理 v1 是便于集成的子集。此契约不含模型推理、静态资产、私有模组回调或团队 VPS API。见 operations.md。"
   },
   "servers": [
     {
@@ -57,6 +57,9 @@
   "security": [
     {
       "ManagementSession": []
+    },
+    {
+      "EmpKey": []
     }
   ],
   "paths": {
@@ -4888,7 +4891,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "事件流使用管理会话；会话过期或轮换后流关闭。空闲时约每 15 秒发送 keep-alive，最多 4 个并发订阅，超限 503 + Retry-After: 15。emp-exiting 之后流结束。"
+        "description": "管理会话过期、轮换或 Key 撤销后，事件流关闭。空闲时约每 15 秒发送 keep-alive，最多 4 个并发订阅，超限 503 + Retry-After: 15。emp-exiting 之后流结束。"
       }
     },
     "/api/diagnostics": {
@@ -9576,7 +9579,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "短时票据，与管理会话绑定；只在有授权且即将导出时签发。亦用于 LAN 发送。",
+        "description": "短时票据，与当前管理身份绑定；只在有授权且即将导出时签发。亦用于 LAN 发送。",
         "requestBody": {
           "required": true,
           "content": {
@@ -9793,7 +9796,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "token 与当前管理会话关联；并非提交导入。",
+        "description": "token 与当前管理身份关联；并非提交导入。",
         "requestBody": {
           "required": true,
           "content": {
@@ -10277,7 +10280,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "使用本机管理会话，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
+        "description": "需要管理权限，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
         "requestBody": {
           "required": true,
           "content": {
@@ -10439,7 +10442,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "使用本机管理会话，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
+        "description": "需要管理权限，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
         "requestBody": {
           "required": true,
           "content": {
@@ -10527,7 +10530,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "使用本机管理会话，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
+        "description": "需要管理权限，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
         "requestBody": {
           "required": true,
           "content": {
@@ -10623,7 +10626,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "使用本机管理会话，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
+        "description": "需要管理权限，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
         "requestBody": {
           "required": true,
           "content": {
@@ -10718,7 +10721,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "description": "使用本机管理会话，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
+        "description": "需要管理权限，发送/接收可打开局域网通道。仅在明确确认目标和凭据转移时执行。",
         "requestBody": {
           "required": true,
           "content": {
@@ -11357,7 +11360,7 @@
           "共享 Core"
         ],
         "summary": "识别本机 EMP 和管理协议",
-        "description": "无需会话或应用令牌。检查 product 为 EMP、management.version 为 1、base_path 及所需 capabilities。若返回 skill，可匿名读取该回环静态入口。没有此端点的旧 Core 仍可使用其已有管理员接口；不探测其他端口。",
+        "description": "匿名查询。检查 product 和 management 的 version、authorization、base_path 与 capabilities。可从同一回环端口匿名读取 skill。此查询不验证实例身份，也不授予管理权限。",
         "security": [],
         "responses": {
           "200": {
@@ -11455,14 +11458,14 @@
         "x-emp-availability": "shared-management-v1"
       }
     },
-    "/api/management/grants": {
+    "/api/keys": {
       "get": {
-        "operationId": "listManagementGrants",
+        "operationId": "listEmpKeys",
         "tags": [
           "共享 Core"
         ],
-        "summary": "列出应用授权和可选权限",
-        "description": "仅限本机管理员。返回授权元数据，不返回令牌或其存储摘要。",
+        "summary": "查看 EMP Key 列表",
+        "description": "仅限本机操作者。列出元数据及兼容的旧令牌，不返回密钥或摘要。",
         "security": [
           {
             "ManagementSession": []
@@ -11476,23 +11479,20 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "grants": {
+                    "keys": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/ManagementGrant"
+                        "$ref": "#/components/schemas/EmpKeyMetadata"
                       }
                     },
-                    "scopes": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/ManagementScope"
-                      },
-                      "uniqueItems": true
+                    "unavailable_store": {
+                      "type": "string",
+                      "enum": ["keys", "legacy"],
+                      "description": "仅在列表不完整时返回。keys 表示 EMP Key 无法读取，legacy 表示旧授权无法读取。另一类仍可查看和撤销。"
                     }
                   },
                   "required": [
-                    "grants",
-                    "scopes"
+                    "keys"
                   ]
                 }
               }
@@ -11517,15 +11517,15 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "x-emp-availability": "shared-management-v1"
+        "x-emp-availability": "emp_key"
       },
       "post": {
-        "operationId": "issueManagementGrant",
+        "operationId": "issueEmpKey",
         "tags": [
           "共享 Core"
         ],
-        "summary": "为应用签发独立管理令牌",
-        "description": "仅限本机管理员，且用户必须明确授权所请求的权限。令牌只在此响应中出现一次；不要输出到终端、日志或对话。优先在 WebUI 授权，或由受信任的程序将响应直接交付到应用的安全存储。命令行的 --pick 只允许授权元数据。",
+        "summary": "创建 EMP Key",
+        "description": "仅限本机操作者。默认仅调用模型，须明确选择管理权限。api_key 仅返回一次，不写入终端、日志或对话。",
         "security": [
           {
             "ManagementSession": []
@@ -11539,23 +11539,21 @@
                 "type": "object",
                 "properties": {
                   "name": {
-                    "type": "string",
-                    "minLength": 1,
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "maxLength": 80
                   },
-                  "scopes": {
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/components/schemas/ManagementScope"
-                    },
-                    "minItems": 1,
-                    "uniqueItems": true
+                  "permission": {
+                    "type": "string",
+                    "enum": [
+                      "model",
+                      "management_and_model"
+                    ],
+                    "default": "model"
                   }
                 },
-                "required": [
-                  "name",
-                  "scopes"
-                ],
                 "additionalProperties": false
               }
             }
@@ -11569,20 +11567,18 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "grant": {
-                      "$ref": "#/components/schemas/ManagementGrant"
+                    "key": {
+                      "$ref": "#/components/schemas/EmpKeyMetadata"
                     },
-                    "token": {
+                    "api_key": {
                       "type": "string",
-                      "minLength": 1,
                       "readOnly": true,
-                      "description": "一次性返回的应用管理令牌。",
-                      "x-emp-sensitive": true
+                      "description": "只显示一次的 EMP Key。"
                     }
                   },
                   "required": [
-                    "grant",
-                    "token"
+                    "key",
+                    "api_key"
                   ]
                 }
               }
@@ -11613,15 +11609,15 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "x-emp-availability": "shared-management-v1"
+        "x-emp-availability": "emp_key"
       },
       "delete": {
-        "operationId": "revokeManagementGrant",
+        "operationId": "revokeEmpKey",
         "tags": [
           "共享 Core"
         ],
-        "summary": "撤销某一应用的管理授权",
-        "description": "仅限本机管理员。撤销后拒绝新请求；不撤销其他应用授权、管理会话、订阅登录或网关设备密钥。",
+        "summary": "按 ID 撤销 EMP Key 或旧令牌",
+        "description": "仅限本机操作者。拒绝后续调用，不变更其他密钥、登录或网关设备密钥。",
         "security": [
           {
             "ManagementSession": []
@@ -11694,7 +11690,7 @@
             "$ref": "#/components/responses/Unexpected"
           }
         },
-        "x-emp-availability": "shared-management-v1"
+        "x-emp-availability": "emp_key"
       }
     },
     "/api/management/v1/services": {
@@ -11704,13 +11700,16 @@
           "共享 Core"
         ],
         "summary": "查看共享 Core 的服务和状态",
-        "description": "使用管理员会话，或具有 services.read 的应用令牌；一次请求只能使用一种身份。外部服务连接状态不是实时可达性探测。instance 和 revision 用于后续写操作。",
+        "description": "使用本机会话、具备管理权限的 EMP Key 或有 services.read 权限的旧令牌，三选一。外部服务连接状态不是实时可达性探测。instance 和 revision 用于后续写操作。",
         "security": [
           {
             "ManagementSession": []
           },
           {
-            "ApplicationManagementToken": []
+            "EmpKey": []
+          },
+          {
+            "LegacyManagementToken": []
           }
         ],
         "responses": {
@@ -11744,7 +11743,7 @@
           }
         },
         "x-emp-availability": "shared-management-v1",
-        "x-emp-application-scope": "services.read"
+        "x-emp-legacy-scope": "services.read"
       }
     },
     "/api/management/v1/models": {
@@ -11754,13 +11753,16 @@
           "共享 Core"
         ],
         "summary": "查看共享 Core 的模型和可用性",
-        "description": "使用管理员会话，或具有 models.read 的应用令牌；一次请求只能使用一种身份。可用性来自当前目录和配置，不保证上游成功或某个网关设备可使用该模型。",
+        "description": "使用本机会话、具备管理权限的 EMP Key 或有 models.read 权限的旧令牌，三选一。可用性来自当前目录和配置，不保证上游成功或某个网关设备可使用该模型。",
         "security": [
           {
             "ManagementSession": []
           },
           {
-            "ApplicationManagementToken": []
+            "EmpKey": []
+          },
+          {
+            "LegacyManagementToken": []
           }
         ],
         "responses": {
@@ -11805,7 +11807,7 @@
           }
         },
         "x-emp-availability": "shared-management-v1",
-        "x-emp-application-scope": "models.read"
+        "x-emp-legacy-scope": "models.read"
       }
     },
     "/api/management/v1/external-services": {
@@ -11815,10 +11817,16 @@
           "共享 Core"
         ],
         "summary": "添加一个外部 API 服务",
-        "description": "只接受具有 external_services.write 的应用令牌，不用管理员会话代替。使用 GET /services 返回的实例和修订。仅支持普通 HTTP API Key 服务；不返回上游密钥。",
+        "description": "使用本机会话、具备管理权限的 EMP Key 或有 external_services.write 权限的旧令牌，三选一。使用 GET /services 返回的实例和修订。仅支持普通 HTTP API Key 服务；不返回上游密钥。",
         "security": [
           {
-            "ApplicationManagementToken": []
+            "ManagementSession": []
+          },
+          {
+            "EmpKey": []
+          },
+          {
+            "LegacyManagementToken": []
           }
         ],
         "requestBody": {
@@ -11871,7 +11879,7 @@
           }
         },
         "x-emp-availability": "shared-management-v1",
-        "x-emp-application-scope": "external_services.write"
+        "x-emp-legacy-scope": "external_services.write"
       }
     },
     "/api/management/v1/external-services/{id}": {
@@ -11881,10 +11889,16 @@
           "共享 Core"
         ],
         "summary": "修改一个外部 API 服务",
-        "description": "只接受具有 external_services.write 的应用令牌。提供最新实例和修订；修订冲突时先重读并核对目标。省略字段保持现值，修改地址或认证方式需在同一请求提供密钥。models 若提供，是该服务要保留的完整模型集合。",
+        "description": "使用本机会话、具备管理权限的 EMP Key 或有 external_services.write 权限的旧令牌，三选一。提供最新实例和修订；修订冲突时先重读并核对目标。省略字段保持现值，修改地址或认证方式需在同一请求提供密钥。models 若提供，是该服务要保留的完整模型集合。",
         "security": [
           {
-            "ApplicationManagementToken": []
+            "ManagementSession": []
+          },
+          {
+            "EmpKey": []
+          },
+          {
+            "LegacyManagementToken": []
           }
         ],
         "requestBody": {
@@ -11952,7 +11966,7 @@
             "description": "GET /services 返回的服务 ID，不在正文重复填写。"
           }
         ],
-        "x-emp-application-scope": "external_services.write"
+        "x-emp-legacy-scope": "external_services.write"
       }
     }
   },
@@ -11962,7 +11976,7 @@
         "type": "apiKey",
         "in": "header",
         "name": "X-EMP-Session",
-        "description": "采用已获授权、绑定到目标 EMP 实例的会话。请求 Host 必须是目标端口的 127.0.0.1 或 localhost；Origin 可省略，若有必须通过回环同源检查。不使用 Cookie 或推理 Bearer 密钥。"
+        "description": "本机可信客户端通过 EMP session --json 获取。只发往返回的回环地址；请求不得同时携带 Authorization。"
       },
       "Bootstrap": {
         "type": "apiKey",
@@ -11976,11 +11990,16 @@
         "name": "X-EMP-Recovery",
         "description": "仅恢复模式使用，与常规管理会话独立；同样要求回环同源。"
       },
-      "ApplicationManagementToken": {
+      "EmpKey": {
         "type": "http",
         "scheme": "bearer",
-        "bearerFormat": "EMP application management token",
-        "description": "用户显式授权、独立可撤销的应用管理令牌。仅在声明此身份的管理 v1 端点发送，不得同时发送 X-EMP-Session。不是订阅凭据或网关设备 Key。"
+        "bearerFormat": "EMP Key",
+        "description": "管理接口要求 management_and_model；默认 model 仅用于模型 API。不得与 X-EMP-Session 混用。"
+      },
+      "LegacyManagementToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "仅兼容升级前签发的管理令牌，仍限指定的管理 v1 端点与原权限，不可调用模型。"
       }
     },
     "schemas": {
@@ -13490,7 +13509,12 @@
                 "uniqueItems": true
               },
               "authorization": {
-                "const": "webui"
+                "type": "string",
+                "enum": [
+                  "emp_key",
+                  "webui"
+                ],
+                "description": "emp_key 支持统一密钥；webui 是旧版应用授权模式。"
               }
             },
             "required": [
@@ -13515,7 +13539,7 @@
           "external_services.write"
         ]
       },
-      "ManagementGrant": {
+      "EmpKeyMetadata": {
         "type": "object",
         "properties": {
           "id": {
@@ -13523,8 +13547,11 @@
             "format": "uuid"
           },
           "name": {
-            "type": "string",
-            "minLength": 1
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "可选备注，不作为身份。"
           },
           "scopes": {
             "type": "array",
@@ -13532,13 +13559,21 @@
               "$ref": "#/components/schemas/ManagementScope"
             },
             "minItems": 1,
-            "uniqueItems": true
+            "uniqueItems": true,
+            "description": "仅旧式管理令牌保留原有权限。"
+          },
+          "permission": {
+            "type": "string",
+            "enum": [
+              "model",
+              "management_and_model",
+              "legacy_management"
+            ]
           }
         },
         "required": [
           "id",
-          "name",
-          "scopes"
+          "permission"
         ]
       },
       "SharedManagementRevision": {

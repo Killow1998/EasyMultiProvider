@@ -573,3 +573,23 @@ fn failed_session_save_leaves_the_bootstrap_link_retryable() {
     );
     server.shutdown().expect("shutdown");
 }
+
+#[test]
+fn refreshing_a_local_session_replaces_only_an_expired_token() {
+    use crate::http::auth::SessionStore;
+    use emp_state::web_session::{create_web_session, load_web_session};
+
+    let fixture = emp_test_support::fixture_dir().unwrap();
+    let path = fixture.path().join("web-session.json");
+    let now = 1_790_000_000.0;
+    let initial = create_web_session(&path, now).unwrap();
+    let expires_at = initial.expires_at();
+    let store = SessionStore::new(initial.clone(), path.clone());
+    store.refresh_expired(now + 1.0).unwrap();
+    assert!(store.contains(Some(initial.token()), now + 1.0));
+
+    store.refresh_expired(expires_at).unwrap();
+    let current = load_web_session(&path, expires_at).unwrap().unwrap();
+    assert!(!store.contains(Some(initial.token()), expires_at));
+    assert!(store.contains(Some(current.token()), expires_at));
+}

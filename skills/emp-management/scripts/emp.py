@@ -1,48 +1,63 @@
-"""Local EMP management client. Uses an existing admin session or an application token."""
+"""Use the local EMP CLI session or an explicit EMP Key on loopback."""
 
 import argparse
 import json
-import os
 import re
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
-
-MANAGEMENT_BASE = "/api/management/v1"
-GRANTS_PATH = "/api/management/grants"
+KEYS_PATH = "/api/keys"
 PUBLIC_GET = {"/healthz", "/api/instance"}
-APPLICATION_TOKEN_PATTERN = re.compile(r"emp_mgmt_[A-Za-z0-9_-]{43}")
+KEY_PATTERN = re.compile(r"emp_(?:key|mgmt)_[A-Za-z0-9_-]+")
 
 
-def redact_application_tokens(text):
-    return APPLICATION_TOKEN_PATTERN.sub("[redacted]", text)
+def redact_keys(text):
+    return KEY_PATTERN.sub("[redacted]", text)
 
 
 class CommandParser(argparse.ArgumentParser):
     def error(self, message):
-        super().error(redact_application_tokens(message))
+        super().error(redact_keys(message))
 
 
-def session_path(config=None):
-    config = config or os.getenv("EASY_MULTI_PROVIDER_CONFIG")
-    if config:
-        root = Path(config).expanduser().parent
-    elif sys.platform == "win32":
-        data = (
-            os.getenv("LOCALAPPDATA")
-            or os.getenv("APPDATA")
-            or Path.home() / "AppData/Local"
+def local_session(binary, config, port, timeout):
+    args = [binary, "session", "--json"]
+    if config is not None:
+        args.extend(["--config", str(Path(config).expanduser())])
+    if port is not None:
+        args.extend(["--port", str(port)])
+    try:
+        result = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=True,
         )
-        root = Path(data) / "EasyMultiProvider"
-    elif sys.platform == "darwin":
-        root = Path.home() / "Library/Application Support/EasyMultiProvider"
-    else:
-        data = os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config"
-        root = Path(data).expanduser() / "easy-multi-provider"
-    return root / "state/web-session.json"
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError(
+            "Cannot open the local EMP session; check --emp-bin, config and port"
+        ) from None
+    try:
+        data = json.loads(result.stdout)
+        match = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]{1,5})", data["origin"])
+        actual = int(match[1]) if match else 0
+        session = data["session"]
+        lifetime = data["expires_in"]
+        if (
+            not 1 <= actual <= 65535
+            or (port is not None and actual != port)
+            or not re.fullmatch(r"[!-~]+", session)
+            or not lifetime > 0
+        ):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("Invalid local EMP session reply") from None
+    return actual, session, time.monotonic() + lifetime
 
 
 class ApiError(Exception):
@@ -58,76 +73,56 @@ class ApiError(Exception):
 
 
 class Client:
-    def __init__(self, config=None, port=4200, timeout=60, *, token=None):
-        if not 1 <= port <= 65535 or timeout <= 0:
+    def __init__(
+        self, config=None, port=None, timeout=60, *, token=None, emp_bin="EMP"
+    ):
+        if (port is not None and not 1 <= port <= 65535) or timeout <= 0:
             raise ValueError("Invalid port or timeout")
         if token is not None and (
             not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token)
         ):
-            raise ValueError("Invalid EMP application token")
+            raise ValueError("Invalid EMP Key")
         self.port = port
         self.timeout = timeout
-        self.session = session_path(config) if token is None else None
-        self._application_token = token
+        self._config = config
+        self._emp_bin = emp_bin
+        self._key = token
+        self._session = None
 
-    def _authentication(self, method, route):
+    def _connection(self, method, route):
         if method == "GET" and route in PUBLIC_GET:
-            return {}
-        service_path = f"{MANAGEMENT_BASE}/external-services"
-        app_read = method == "GET" and route in (
-            f"{MANAGEMENT_BASE}/services",
-            f"{MANAGEMENT_BASE}/models",
-        )
-        app_write = (method == "POST" and route == service_path) or (
-            method == "PATCH" and re.fullmatch(rf"{service_path}/[^/]+", route) is not None
-        )
-        if self._application_token is not None:
-            if not (app_read or app_write):
-                raise ValueError(
-                    "EMP application tokens can only call management v1 routes"
-                )
-            return {"Authorization": "Bearer " + self._application_token}
-        if app_write:
-            raise ValueError("Management v1 writes require an EMP application token")
-        if not app_read and (
-            route == MANAGEMENT_BASE or route.startswith(MANAGEMENT_BASE + "/")
-        ):
-            raise ValueError("Unsupported EMP management v1 operation")
+            return self.port or 4200, {}
         if (
-            not route.startswith("/api/")
+            not route.startswith(("/api/", "/v1/"))
             or route == "/api/session"
             or route.startswith("/api/recovery")
         ):
             raise ValueError(
-                "Expected /api/... or GET /healthz; bootstrap and recovery are separate"
+                "Expected /api/..., /v1/... or GET /healthz; bootstrap and recovery are separate"
             )
-        try:
-            saved = json.loads(self.session.read_bytes())
-            token = saved["token"]
-            expired = saved["expires_at"] <= time.time()
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise ValueError(
-                "Cannot read EMP management session; check the configuration location"
-            ) from exc
-        if expired:
-            raise ValueError("EMP management session expired")
-        if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
-            raise ValueError("Invalid EMP management session")
-        return {"X-EMP-Session": token}
+        if self._key is not None:
+            return self.port or 4200, {"Authorization": "Bearer " + self._key}
+        if self._session is None or self._session[2] <= time.monotonic():
+            self._session = local_session(
+                self._emp_bin, self._config, self.port, self.timeout
+            )
+        port, token, _ = self._session
+        return port, {"X-EMP-Session": token}
 
     @contextmanager
     def open(self, method, path, body=None, *, accept="application/json"):
-        route = path.partition("?")[0]
-        headers = {"Origin": f"http://127.0.0.1:{self.port}", "Accept": accept}
-        headers.update(self._authentication(method, route))
+        port, headers = self._connection(method, path.partition("?")[0])
+        headers["Accept"] = accept
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body, allow_nan=False).encode()
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
+        connection = HTTPConnection("127.0.0.1", port, timeout=self.timeout)
         try:
             connection.request(method, path, body=data, headers=headers)
             with connection.getresponse() as response:
+                if response.status == 401:
+                    self._session = None
                 if not 200 <= response.status < 300:
                     try:
                         error = json.load(response)
@@ -177,30 +172,31 @@ def select(payload, pointer):
     return payload
 
 
-def read_application_token(path):
+def read_key(path):
     try:
         with Path(path).expanduser().open("rb") as token_file:
             value = token_file.read(4097)
         if len(value) > 4096:
-            raise ValueError("Invalid EMP application token file")
+            raise ValueError("Invalid EMP Key file")
         return value.decode("ascii").strip()
     except (OSError, UnicodeError):
-        raise ValueError("Cannot read EMP application token file") from None
+        raise ValueError("Cannot read EMP Key file") from None
 
 
 def main():
     parser = CommandParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--config", help="Config path for the local EMP CLI")
     parser.add_argument(
-        "--config", help="EMP config path (locates the session; does not set the port)"
+        "--emp-bin", default="EMP", help="Trusted EMP executable for local sessions"
     )
     parser.add_argument(
-        "--port", type=int, default=4200, help="Known EMP loopback port (default 4200)"
+        "--port", type=int, help="Loopback port (CLI setting locally, otherwise 4200)"
     )
     parser.add_argument(
         "--timeout", type=float, default=60, help="Socket timeout in seconds"
     )
     parser.add_argument(
-        "--token-file", help="Read an EMP application token from a file, not argv"
+        "--key-file", "--token-file", help="Read an EMP Key from a private file"
     )
     commands = parser.add_subparsers(dest="command", required=True)
     lookup = commands.add_parser(
@@ -237,26 +233,28 @@ def main():
                 parser.error("Unknown OpenAPI pointer")
             print(json.dumps(value, ensure_ascii=False, indent=2))
         return
-    issuing_grant = (args.command, args.path.partition("?")[0]) == ("POST", GRANTS_PATH)
-    if issuing_grant and any(
-        not re.fullmatch(r"/grant(?:/(?:id|name|scopes(?:/[0-9]+)?))?", pointer)
+    issuing_key = (args.command, args.path.partition("?")[0]) == ("POST", KEYS_PATH)
+    if issuing_key and any(
+        not re.fullmatch(r"/key(?:/(?:id|name|permission))?", pointer)
         for pointer in args.pick or ()
     ):
-        parser.error("Grant issuance only prints /grant metadata, never its token")
+        parser.error("Key creation only prints /key metadata, never the secret")
     body = None
     if args.command in ("POST", "PATCH") or getattr(args, "stdin", False):
         body = json.load(sys.stdin.buffer)
         if not isinstance(body, dict):
             parser.error("Expected a JSON object on stdin")
-    token = read_application_token(args.token_file) if args.token_file is not None else None
-    client = Client(args.config, args.port, args.timeout, token=token)
+    token = read_key(args.key_file) if args.key_file is not None else None
+    client = Client(
+        args.config, args.port, args.timeout, token=token, emp_bin=args.emp_bin
+    )
     status, result = client.request(args.command, args.path, body)
-    if issuing_grant and isinstance(result, dict):
-        grant = result.get("grant")
-        result = {"grant": {}}
-        if isinstance(grant, dict):
-            result["grant"] = {
-                name: grant[name] for name in ("id", "name", "scopes") if name in grant
+    if issuing_key and isinstance(result, dict):
+        key = result.get("key")
+        result = {"key": {}}
+        if isinstance(key, dict):
+            result["key"] = {
+                name: key[name] for name in ("id", "name", "permission") if name in key
             }
     summary = {"http": status}
     if args.pick:
@@ -270,14 +268,14 @@ def main():
         summary["fields"] = list(result)
     elif isinstance(result, list):
         summary["count"] = len(result)
-    print(redact_application_tokens(json.dumps(summary, ensure_ascii=False)))
+    print(redact_keys(json.dumps(summary, ensure_ascii=False)))
 
 
 if __name__ == "__main__":
     try:
         main()
     except (ApiError, ValueError) as error:
-        sys.exit(redact_application_tokens(str(error)))
+        sys.exit(redact_keys(str(error)))
     except (OSError, HTTPException) as error:
         sys.exit(
             f"{type(error).__name__}: check EMP and verify state before repeating a write"

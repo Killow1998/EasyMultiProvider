@@ -5,6 +5,7 @@ use std::{path::PathBuf, process::ExitCode};
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Operation {
     Status,
+    Session,
     Providers,
     Models,
     Accounts,
@@ -25,6 +26,7 @@ impl Operation {
     pub(super) fn named(name: &str) -> Option<Self> {
         Some(match name {
             "status" => Self::Status,
+            "session" => Self::Session,
             "providers" => Self::Providers,
             "models" => Self::Models,
             "accounts" => Self::Accounts,
@@ -38,6 +40,7 @@ impl Operation {
     pub(super) fn command(self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::Session => "session",
             Self::Providers => "providers list",
             Self::Models => "models list",
             Self::Accounts => "accounts list",
@@ -50,6 +53,9 @@ impl Operation {
     pub(super) fn description(self) -> &'static str {
         match self {
             Self::Status => "Identify the running local EMP and its management API.",
+            Self::Session => {
+                "Return the local origin, session credential and remaining lifetime for a trusted same-user client. Treat the output as a secret."
+            }
             Self::Providers => "List configured services.",
             Self::Models => "List models and their availability.",
             Self::Accounts => "List subscription accounts without credentials.",
@@ -99,12 +105,16 @@ impl Operation {
                 _ => return Err(format!("unknown option for EMP {}", self.command())),
             }
         }
+        if self == Self::Session && !query.json {
+            return Err("usage: EMP session --json [--config CONFIG] [--port PORT]".into());
+        }
         Ok(query)
     }
 
     fn endpoint(self) -> &'static str {
         match self {
             Self::Status => "/api/instance",
+            Self::Session => unreachable!("sessions are read locally"),
             Self::Providers => "/api/management/v1/services",
             Self::Models => "/api/management/v1/models",
             Self::Accounts | Self::Quota => "/api/accounts",
@@ -159,6 +169,9 @@ impl Query {
         };
         let core = LocalCore::connect(&config, port)?;
         let op = self.operation;
+        if op == Operation::Session {
+            return core.session(&config);
+        }
         let data = core.get(
             op.endpoint(),
             (op != Operation::Status).then_some(config.as_path()),
@@ -277,6 +290,7 @@ fn cell(value: &Value) -> String {
 
 fn display(op: Operation, data: &Value) {
     let (rows, columns): (_, &[&str]) = match op {
+        Operation::Session => unreachable!("a session requires explicit JSON output"),
         Operation::Status => {
             println!(
                 "EMP {} running on 127.0.0.1:{} (management API v{})",
