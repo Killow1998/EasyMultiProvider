@@ -8,7 +8,7 @@
 
 **使用与更新**
 
-- **年度回顾不再单占一行。** 1 月 1–10 日，从「统计」标题旁进入。用量不完整时，点详细总览里的「?」查看说明，车票上不再印出这些说明。
+- **年度回顾不再单占一行。** 1 月 1–10 日，从「统计」标题旁进入。用量不完整时，点详细总览中 Tokens 旁的「?」查看说明，车票上不再印出这些说明。
 - **更新时少一次重试。** 新版启动后，刚到的模型请求会短暂等待更新确认。未能确认时仍会提示稍后重试。
 - **旧版无法检查更新？** 等任务结束后正常退出 EMP，手动安装新版 Core 即可，无需删除配置。
 
@@ -21,7 +21,7 @@
 
 **Using and updating EMP**
 
-- **Annual recap now sits beside the Statistics title.** Open it January 1–10. If usage is incomplete, select ? in Detailed overview for details. These notes no longer appear on tickets.
+- **Annual recap now sits beside the Statistics title.** Open it January 1–10. If usage is incomplete, select ? next to Tokens in Detailed overview for details. These notes no longer appear on tickets.
 - **Fewer retries during updates.** Model requests that arrive as the new version starts wait briefly for confirmation. If the update remains unconfirmed, EMP still asks you to retry.
 - **Can't check for updates on an older version?** Finish active tasks, quit EMP and install Core manually. Keep your settings.
 

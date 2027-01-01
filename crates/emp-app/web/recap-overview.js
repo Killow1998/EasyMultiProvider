@@ -1,5 +1,5 @@
 export function mountRecapOverview(root, {year, report, summary, tr, esc, locale}) {
-  const {days, activeDays, streak, models, totalTokens, partialTokens, cacheRate, partialCache} = summary;
+  const {days, activeDays, streak, models, totalTokens, partialTokens, cacheRate} = summary;
   const counts = new Intl.NumberFormat(locale);
   const compact = new Intl.NumberFormat(locale, {notation:'compact', maximumFractionDigits:2});
   const percentage = new Intl.NumberFormat(locale, {style:'percent', minimumFractionDigits:1, maximumFractionDigits:1});
@@ -39,7 +39,7 @@ export function mountRecapOverview(root, {year, report, summary, tr, esc, locale
       <div class="annual-metrics">
         ${metric(tr('recap_stats.calls'), calls < 1000000 ? counts.format(calls) : compact.format(calls), tr('recap_stats.daily_average',{count:average}), counts.format(calls))}
         ${metric('Tokens', total, tokenHint, summary.hasTokens ? counts.format(totalTokens) : '—', tokenHelp)}
-        ${metric(tr('recap_stats.cache'), cacheRate == null ? '—' : percentage.format(cacheRate), tr('recap_stats.cache_ratio'), undefined, partialCache ? tr('recap.partial_cache') : '')}
+        ${metric(tr('recap_stats.cache'), cacheRate == null ? '—' : percentage.format(cacheRate), tr('recap_stats.cache_ratio'))}
       </div>
       <section>
         <div class="annual-row">
