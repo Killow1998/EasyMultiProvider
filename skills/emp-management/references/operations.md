@@ -108,6 +108,7 @@ PY
 
 ### 存储与卸载
 
-- `GET /api/storage` 使用本机管理员会话，按类别返回文件大小和笔数，并给出卸载的目标配置、Codex 主目录与团队待上报笔数。待上报笔数为 `null` 表示无法核验，不等于零。
+- `GET /api/storage` 需要管理权限，按类别返回文件大小和笔数，并给出账本整理状态、卸载的目标配置、Codex 主目录与团队待上报笔数。待上报笔数为 `null` 表示无法核验，不等于零。
 - `POST /api/storage/clean` 仅接受 `{"category":"previous_logs","confirm":true}`，或把类别改为 `tutorial_cache`、`history_repair_backups`。删除前确认目标实例和类别；不要把日志清理当作删除当前日志，把移除已提交修复备份当作删除 Codex 会话，或依据文件大小推断实际释放的磁盘块。
-- 整体卸载不提供 HTTP 写入口。使用 `EMP uninstall --config PATH` 预览，先让运行中的 Team 模组完成上报，或由用户明确放弃精确笔数；退出此实例后才执行 `--apply`。用量账本压缩走已退出实例的 `EMP compact-ledger --config PATH`，不清除历史。
+- 整体卸载不提供 HTTP 写入口。使用 `EMP uninstall --config PATH` 预览，先让运行中的 Team 模组完成上报，或由用户明确放弃精确笔数；退出此实例后才执行 `--apply`。
+- 用量账本在使用 EMP 的「退出」后按需整理，不清除历史或待上报记录。通过本机存储查看状态和上次实际回收量；需要手动整理时，退出该实例后可用 `EMP compact-ledger --config PATH`。

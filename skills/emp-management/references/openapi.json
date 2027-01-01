@@ -648,8 +648,8 @@
         "tags": [
           "配置与本机"
         ],
-        "summary": "按类别统计 EMP 本机文件",
-        "description": "仅本机管理员会话。按文件逻辑大小统计；不返回文件内容，不跟随链接。待上报笔数为 null 表示无法核验。",
+        "summary": "查看 EMP 本机存储和账本整理状态",
+        "description": "需要管理权限。按文件逻辑大小统计；不返回文件内容，不跟随链接。待上报笔数为 null 表示无法核验。",
         "responses": {
           "200": {
             "description": "成功。",
@@ -734,6 +734,33 @@
                         "partial"
                       ]
                     },
+                    "ledger_maintenance": {
+                      "type": "object",
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "empty",
+                            "legacy",
+                            "retry",
+                            "reclaimable",
+                            "current",
+                            "unavailable"
+                          ]
+                        },
+                        "last_reclaimed_bytes": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "最近一次成功整理使账本主文件减少的字节数，不含 SQLite 附属文件。没有结果时为 null 或不返回。"
+                        }
+                      },
+                      "required": [
+                        "state"
+                      ]
+                    },
                     "uninstall": {
                       "type": "object",
                       "properties": {
@@ -778,6 +805,7 @@
                   },
                   "required": [
                     "inventory",
+                    "ledger_maintenance",
                     "uninstall"
                   ]
                 }

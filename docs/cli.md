@@ -105,8 +105,9 @@ freed.
 Storage cleanup only removes previous EMP runs' diagnostic logs, matching
 legacy tutorial copies, or verified committed history-repair backups, depending
 on the action selected. Unverified originals, current-run logs and generated
-images are retained. To reclaim unused space without deleting usage or Team
-reports, quit this instance and run:
+images are retained. The ledger is optimized when needed on a successful
+**Quit** in EMP. **Settings → Storage** shows its status and the result
+of the last optimization. To compact manually, quit this instance first:
 
 ```text
 EMP compact-ledger --config PATH --json

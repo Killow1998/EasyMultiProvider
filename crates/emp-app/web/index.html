@@ -1615,7 +1615,7 @@ function finishQuit() {
     element.inert = true;
     element.hidden = true;
   }
-  document.body.insertAdjacentHTML('beforeend', `<main id="emp_exited" role="status"><section><h1>${tr("core.emp_has_exited")}</h1><p>${tr("core.native_configuration_restored_you_can_close_this_page")}</p></section></main>`);
+  document.body.insertAdjacentHTML('beforeend', `<main id="emp_exited" role="status"><section><h1>${tr("core.quitting")}</h1><p>${tr("core.native_configuration_restored_you_can_close_this_page")}</p></section></main>`);
   window.close();
 }
 

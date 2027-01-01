@@ -259,7 +259,7 @@ fn run_started_server(
     {
         item.remove();
     }
-    let cleanup = server.shutdown_with_handoff(handoff, || drop(signals));
+    let cleanup = server.shutdown_with_handoff(handoff, || signals.finish());
     restore.disarm();
     cleanup
 }

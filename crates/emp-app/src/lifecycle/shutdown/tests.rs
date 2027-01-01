@@ -81,18 +81,117 @@ fn exit_restores_before_active_requests_and_websockets_release() {
 fn hold_journal_event(
     state: &ServerState,
     event: &'static str,
-) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (entered, writing) = mpsc::channel();
-    let (resume, release) = mpsc::channel();
-    state
-        .backend
-        .diagnostics
-        .journal
-        .gate_next_event(event, move || {
-            let _ = entered.send(());
-            let _ = release.recv();
-        });
-    (writing, resume)
+) -> Observation<(), mpsc::Sender<()>> {
+    Observation::with_worker(|probe| {
+        let (resume, release) = mpsc::channel();
+        state
+            .backend
+            .diagnostics
+            .journal
+            .gate_next_event(event, move || {
+                probe.observe(|_| ());
+                let _ = release.recv();
+            });
+        resume
+    })
+}
+
+#[test]
+fn ledger_maintenance_requires_a_confirmed_quit_and_successful_shutdown() {
+    use crate::server::{
+        ShutdownReason,
+        raw_tcp::{RawClient, wire_timeout},
+    };
+    use emp_storage::diagnostics::ServiceOwner;
+    use serde_json::json;
+
+    for (reason, normal_exit, handoff, failing_worker) in [
+        (ShutdownReason::ResponseWritten, true, false, false),
+        (ShutdownReason::ResponseWriteFailed, true, false, false),
+        (ShutdownReason::Requested, false, false, false),
+        (ShutdownReason::UserQuit, false, false, false),
+        (ShutdownReason::UserQuit, true, true, false),
+        (ShutdownReason::UserQuit, true, false, true),
+    ] {
+        let (directory, mut server) = fixture();
+        let state = Arc::clone(&server.state);
+        let root = directory.path().join("state");
+        let ledger = root.join("usage.sqlite3");
+        state
+            .backend
+            .usage
+            .ledger
+            .record_call(
+                &json!({"request_id":"fixture","route":"responses","success":true}),
+                1.,
+                2.,
+            )
+            .unwrap();
+        rusqlite::Connection::open(&ledger)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE usage_sessions;
+             CREATE TABLE usage_sessions (
+                event_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY(event_id,session_id)
+             );",
+            )
+            .unwrap();
+        let status = || {
+            crate::services::storage::ledger_maintenance(&state.backend.configuration.config_path)
+        };
+        assert_eq!(status()["state"], "legacy");
+
+        if reason == ShutdownReason::ResponseWritten {
+            let address = server.local_addr();
+            let quit = format!(
+                "POST /api/quit HTTP/1.1\r\nHost: {address}\r\nX-EMP-Session: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                server.session_token(),
+            );
+            state.backend.transport.runtime.block_on(async {
+                let mut reply = RawClient::request(address, quit.as_bytes()).await;
+                assert!(reply.head.starts_with("HTTP/1.1 200 "), "{}", reply.head);
+                assert_eq!(
+                    reply.rest(&Deadline::after(wire_timeout())).await,
+                    br#"{"status":"stopping"}"#
+                );
+            });
+            let journal = hold_journal_event(&state, "usage_ledger_optimized");
+            let deadline = Deadline::after(wire_timeout());
+            let writing = journal.begin(deadline, "usage ledger optimization journal event");
+            let stopped = std::thread::spawn(move || server.shutdown_with_handoff(false, || true));
+            let written = writing.wait();
+            let owner = ServiceOwner::acquire(&root);
+            let _ = journal.worker().send(());
+            stopped.join().unwrap().unwrap();
+            written.unwrap();
+            assert!(
+                owner.is_err(),
+                "maintenance must still hold service ownership"
+            );
+            assert_eq!(status()["state"], "current");
+            assert!(status()["last_reclaimed_bytes"].is_number());
+        } else {
+            if reason != ShutdownReason::Requested {
+                crate::services::shutdown::prepare_quit(None, &state, 0)
+                    .map_err(|error| error.message)
+                    .unwrap();
+            }
+            state.lifecycle.stop(reason);
+            if failing_worker {
+                server
+                    .workers
+                    .push(std::thread::spawn(|| panic!("synthetic worker failure")));
+            }
+            let result = server.shutdown_with_handoff(handoff, || normal_exit);
+            assert_eq!(result.is_err(), failing_worker, "{reason:?}");
+            assert_eq!(
+                status(),
+                json!({"state":"legacy","last_reclaimed_bytes":null}),
+                "{reason:?}"
+            );
+        }
+        assert!(ServiceOwner::acquire(&root).is_ok());
+    }
 }
 
 #[test]
@@ -133,19 +232,21 @@ fn final_journal_flush_waits_for_the_exit_restore_receipt() {
             assert!(!before.iter().any(|record| {
                 record["event"] == "session_exit_restore" || record["event"] == "shutdown_complete"
             }));
-            let (writing, resume) = hold_journal_event(&state, "session_exit_restore");
+            let journal = hold_journal_event(&state, "session_exit_restore");
             let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+            let writing = journal.begin(deadline, "session exit restore journal event");
             let returned = callback.begin(deadline, "exit callback confirmed its receipt");
-            writing.recv_timeout(deadline.remaining()).unwrap();
+            writing.wait().unwrap();
             assert!(state.backend.diagnostics.journal.flush_pending_for_test());
             assert!(
                 !crate::tests::live_journal(directory.path())
                     .iter()
                     .any(|record| record["event"] == "session_exit_restore")
             );
-            resume.send(()).unwrap();
+            journal.worker().send(()).unwrap();
             assert!(returned.wait().unwrap());
             drop(callback);
+            false
         })
         .unwrap();
 
@@ -173,10 +274,11 @@ fn recovery_is_rejected_until_final_journal_confirmation() {
     let shutdown = Observation::spawn(move |probe| {
         probe.observe(|_| server.shutdown());
     });
-    let (writing, resume) = hold_journal_event(&state, "shutdown_complete");
+    let journal = hold_journal_event(&state, "shutdown_complete");
     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let writing = journal.begin(deadline, "shutdown complete journal event");
     let result = shutdown.begin(deadline, "finish shutdown");
-    writing.recv_timeout(deadline.remaining()).unwrap();
+    writing.wait().unwrap();
     crate::server::RECOVERY_ACCEPT_FAILURE.set(Some(std::io::ErrorKind::PermissionDenied));
     assert!(matches!(run_recovery(), Err(AppError::ServiceOwned)));
     state
@@ -184,7 +286,7 @@ fn recovery_is_rejected_until_final_journal_confirmation() {
         .diagnostics
         .journal
         .event("info", "late_exit_event", &serde_json::Value::Null);
-    resume.send(()).unwrap();
+    journal.worker().send(()).unwrap();
     result.wait().unwrap().unwrap();
     assert!(
         crate::tests::live_journal(directory.path())

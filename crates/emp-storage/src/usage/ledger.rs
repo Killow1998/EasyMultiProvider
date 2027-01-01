@@ -38,6 +38,8 @@ pub use database::{USAGE_DATABASE_COMPANIONS, USAGE_DATABASE_NAME, backup_usage_
 mod team;
 pub use calls::CallFilter;
 mod identities;
+mod maintenance;
+pub use maintenance::{LedgerCompaction, LedgerMaintenance};
 mod query;
 mod read_cache;
 mod report_hours;
@@ -387,7 +389,7 @@ impl UsageLedger {
                 ]
                 .map(|key| sql(&quote[key]))
                 .to_vec();
-                values.push(SqlValue::Text(python_json(&quote["rates"], true)));
+                values.push(SqlValue::Text(quote["rates"].to_string()));
                 values.push(sql(&event["id"]));
                 tx.prepare_cached(
                     "UPDATE usage_events SET cost_nanos=?,price_issue=?,price_key=?,
@@ -430,7 +432,7 @@ fn insert_usage(
     ] {
         values.push(sql(&usage.quote[field]));
     }
-    values.push(SqlValue::Text(python_json(&usage.quote["rates"], true)));
+    values.push(SqlValue::Text(usage.quote["rates"].to_string()));
     let turn = text(event, "usage_turn", "");
     let route_model = text(event, "route_model", "");
     let counts = ["input_tokens", "output_tokens", "cached_input_tokens"]

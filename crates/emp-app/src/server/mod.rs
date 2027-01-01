@@ -15,7 +15,7 @@ pub(crate) mod transport;
 use crate::app::ServerState;
 use crate::services::{
     connection_admission::{BusinessToken, ConnectionAdmission},
-    management_events::ManagementEvents,
+    management_events::{Change, ManagementEvents},
     updates::UpdateState,
 };
 use accept::{ACCEPT_RETRY, AcceptLog, request_rejected};
@@ -49,6 +49,7 @@ pub(crate) const REQUEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShutdownReason {
     Requested,
+    UserQuit,
     ResponseWritten,
     ResponseWriteFailed,
     RecoveryReset,
@@ -172,6 +173,17 @@ impl ServerControl {
         ShutdownSignal(self.stopped.subscribe())
     }
 
+    pub(crate) fn confirmed_user_quit(&self) -> bool {
+        self.user_quit.load(Ordering::Acquire)
+            && matches!(
+                *self.stopped.borrow(),
+                Some((
+                    ShutdownReason::UserQuit | ShutdownReason::ResponseWritten,
+                    _
+                ))
+            )
+    }
+
     pub(crate) fn stop(&self, reason: ShutdownReason) {
         self.stopped.send_if_modified(|state| {
             if state.is_some() {
@@ -183,6 +195,9 @@ impl ServerControl {
             }
             self.shutdown.store(true, Ordering::Release);
             if let Some(events) = &self.management_events {
+                if self.user_quit.load(Ordering::Acquire) {
+                    events.publish(Change::Quit);
+                }
                 events.close();
             }
             *state = Some((reason, self.drain_clock.now() + REQUEST_DRAIN_TIMEOUT));

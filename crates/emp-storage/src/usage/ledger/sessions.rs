@@ -12,22 +12,28 @@ const CREATE_SESSIONS: &str = "CREATE TABLE usage_sessions (
     event_id TEXT NOT NULL, session_id TEXT NOT NULL,
     PRIMARY KEY(event_id,session_id)) WITHOUT ROWID;";
 
-pub(super) fn compact(connection: &mut Connection) -> Result<()> {
-    let tx = connection.transaction()?;
-    let compact: bool = tx.query_row(
-        "SELECT wr FROM pragma_table_list('usage_sessions') WHERE schema='main'",
-        [],
-        |row| row.get(0),
-    )?;
-    if !compact {
-        tx.execute_batch("ALTER TABLE usage_sessions RENAME TO old_usage_sessions;")?;
-        tx.execute_batch(CREATE_SESSIONS)?;
-        tx.execute_batch("INSERT INTO usage_sessions SELECT * FROM old_usage_sessions ORDER BY event_id,session_id;
-            DROP TABLE old_usage_sessions;")?;
-        report_hours::install(&tx)?;
+pub(super) fn legacy_layout(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT wr=0 FROM pragma_table_list('usage_sessions') WHERE schema='main'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+}
+
+pub(super) fn compact(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
+    if !legacy_layout(tx)? {
+        return Ok(false);
     }
-    tx.commit()?;
-    Ok(())
+    tx.execute_batch("ALTER TABLE usage_sessions RENAME TO old_usage_sessions;")?;
+    tx.execute_batch(CREATE_SESSIONS)?;
+    tx.execute_batch(
+        "INSERT INTO usage_sessions SELECT * FROM old_usage_sessions ORDER BY event_id,session_id;
+        DROP TABLE old_usage_sessions;",
+    )?;
+    report_hours::install(tx)?;
+    Ok(true)
 }
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {

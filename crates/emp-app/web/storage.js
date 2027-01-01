@@ -63,6 +63,24 @@ function createStorage({api, openModal, $, esc, tr, copyText, notice, language})
     return Boolean(data.config && data.codex_home);
   }
 
+  function ledgerStatus(ledger) {
+    const states = {
+      empty:'storage.ledger_empty',
+      legacy:'storage.ledger_legacy',
+      retry:'storage.ledger_retry',
+      reclaimable:'storage.ledger_reclaimable',
+      current:'storage.ledger_current',
+      unavailable:'storage.ledger_unavailable',
+    };
+    const message = states[ledger?.state] || states.unavailable;
+    const reclaimed = ledger?.last_reclaimed_bytes;
+    return `<div class="storage-block">
+      <h3>${tr('storage.usage')}</h3>
+      <p class="storage-note">${tr(message)}</p>
+      ${Number.isFinite(reclaimed) ? `<p class="storage-note">${tr('storage.ledger_last_reclaimed', {size:size(reclaimed)})}</p>` : ''}
+    </div>`;
+  }
+
   function maintenance(inventory, uninstall) {
     const cleanable = inventory.cleanable || {};
     const categories = inventory.categories || {};
@@ -74,7 +92,6 @@ function createStorage({api, openModal, $, esc, tr, copyText, notice, language})
     const buttons = cleanups.filter(([, files]) => files > 0).map(([category]) =>
       `<button type="button" class="secondary" data-storage-clean="${category}">${tr('storage.' + category)}</button>`);
     if (commandAvailable(uninstall)) {
-      if (categories.usage) buttons.push(`<button type="button" class="secondary" data-storage-compact>${tr('storage.compact_ledger')}</button>`);
       buttons.push(`<button type="button" class="secondary" data-storage-uninstall>${tr('storage.uninstall')}</button>`);
     }
     if (!buttons.length) return '';
@@ -148,17 +165,16 @@ function createStorage({api, openModal, $, esc, tr, copyText, notice, language})
           status.textContent = '';
         }
         if (!view.isConnected || !data) return;
-        const {inventory = {}, uninstall = {}} = data;
+        const {inventory = {}, ledger_maintenance, uninstall = {}} = data;
         const categories = inventory.categories || {};
         const entries = breakdown(categories);
         view.querySelector('[data-storage-total]').textContent = size(inventory.total?.bytes);
         chart.innerHTML = overview(inventory, entries);
-        content.innerHTML = details(entries, expanded) + locations(uninstall, categories) + maintenance(inventory, uninstall);
+        content.innerHTML = details(entries, expanded) + ledgerStatus(ledger_maintenance) +
+          locations(uninstall, categories) + maintenance(inventory, uninstall);
 
         const disclosure = content.querySelector('details');
         if (disclosure) disclosure.ontoggle = () => { expanded = disclosure.open; };
-        const compact = content.querySelector('[data-storage-compact]');
-        if (compact) compact.onclick = () => showCompaction(uninstall, reopen);
         const uninstallButton = content.querySelector('[data-storage-uninstall]');
         if (uninstallButton) uninstallButton.onclick = () => showUninstall(uninstall, reopen);
         for (const clean of content.querySelectorAll('[data-storage-clean]')) {
@@ -199,14 +215,6 @@ function createStorage({api, openModal, $, esc, tr, copyText, notice, language})
       : 'CODEX_HOME=' + quote(data.codex_home) + ' ';
     const executable = data.executable ? quote(data.executable) : 'EMP';
     return prefix + (windows ? '& ' : '') + executable + ' ' + subcommand + ' --config ' + quote(data.config);
-  }
-
-  function showCompaction(data, back) {
-    openModal(tr('storage.compact_ledger'), `<div class="settings-list">
-      <p>${tr('storage.compact_ledger_info')}</p>
-      <button type="button" class="secondary" data-storage-copy>${tr('storage.compact_ledger_copy')}</button></div>`,
-      '', null, null, {back});
-    $('modal_body').querySelector('[data-storage-copy]').onclick = () => copyText(command(data, 'compact-ledger'), tr('storage.compact_ledger_copied'));
   }
 
   function showUninstall(data, back) {

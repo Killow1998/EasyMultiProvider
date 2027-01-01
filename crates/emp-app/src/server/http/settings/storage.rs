@@ -24,6 +24,7 @@ fn read(state: &ServerState) -> JsonReply {
     let program = data::program_context();
     JsonReply::ok_json(&json!({
         "inventory": data::inventory(config, home),
+        "ledger_maintenance": data::ledger_maintenance(config),
         "uninstall": {
             "config": config,
             "codex_home": home,

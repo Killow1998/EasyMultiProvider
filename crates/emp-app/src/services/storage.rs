@@ -11,6 +11,7 @@ use std::{
 };
 
 use emp_state::filesystem::{ensure_managed_write_path, metadata_is_link_or_reparse};
+use emp_storage::usage::ledger::{LedgerCompaction, UsageLedger};
 
 pub(crate) fn program_context() -> Option<(PathBuf, &'static str)> {
     program::Program::detect()
@@ -351,5 +352,29 @@ pub(crate) fn pending_team_reports(config: &Path) -> io::Result<u64> {
             .map_err(io::Error::other)
     } else {
         Ok(0)
+    }
+}
+
+pub(crate) fn ledger_maintenance(config: &Path) -> serde_json::Value {
+    let status = checked_usage_database(config).and_then(|path| {
+        path.map_or(Ok(None), |path| {
+            UsageLedger::maintenance_status(&path).map_err(io::Error::other)
+        })
+    });
+    match status {
+        Ok(Some(status)) => serde_json::json!(status),
+        Ok(None) => serde_json::json!({"state": "empty"}),
+        Err(_) => serde_json::json!({"state": "unavailable"}),
+    }
+}
+
+pub(crate) fn maintain_ledger(
+    config: &Path,
+    ledger: &UsageLedger,
+) -> io::Result<Option<LedgerCompaction>> {
+    if checked_usage_database(config)?.is_some() {
+        ledger.maintain_after_shutdown().map_err(io::Error::other)
+    } else {
+        Ok(None)
     }
 }

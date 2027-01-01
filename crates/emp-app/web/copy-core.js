@@ -317,7 +317,7 @@ registerUiCopy({
   "core.confirm": ["确定","Confirm"],
   "core.working": ["处理中…","Working…"],
   "core.emp_has_exited": ["EMP 已退出","EMP has exited"],
-  "core.native_configuration_restored_you_can_close_this_page": ["已恢复原生配置，可以关闭此页面。需要再次使用时，请启动 EMP。","Native configuration restored. You can close this page. Start EMP again when you need it."],
+  "core.native_configuration_restored_you_can_close_this_page": ["已恢复原生配置，可以关闭此页面。待 EMP 退出后可重新启动。","Native configuration restored. You can close this page and restart EMP after it finishes shutting down."],
   "core.codex_is_still_using_conversation_history_finish_active_conversations": ["Codex 仍在使用对话历史。请先完成活动对话，再关闭 ChatGPT App、Codex CLI 和 IDE 中的 Codex 会话，然后重试。","Codex is still using conversation history. Finish active conversations, close ChatGPT App, Codex CLI and Codex sessions in your IDE, then retry."],
   "core.no_api_key_has_been_entered_yet": ["还没有填写 API Key。","No API key has been entered yet."],
   "core.the_server_returned_an_invalid_response": ["服务器返回了无效响应","The server returned an invalid response"],

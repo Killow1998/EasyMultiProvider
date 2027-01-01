@@ -66,13 +66,13 @@ impl Drop for RestoreBeforeExit {
 impl ServerHandle {
     pub fn shutdown(self) -> Result<(), AppError> {
         let preserve_integration = self.state.lifecycle.updates().manager.startup_pending();
-        self.shutdown_with_handoff(preserve_integration, || {})
+        self.shutdown_with_handoff(preserve_integration, || false)
     }
 
     pub(super) fn shutdown_with_handoff(
         mut self,
         preserve_integration: bool,
-        close_exit_callbacks: impl FnOnce(),
+        finish_exit_callbacks: impl FnOnce() -> bool,
     ) -> Result<(), AppError> {
         self.state.backend.diagnostics.journal.event(
             "info",
@@ -80,7 +80,14 @@ impl ServerHandle {
             &serde_json::json!({}),
         );
         let result = self.shutdown_inner(preserve_integration);
-        close_exit_callbacks();
+        let normal_exit = finish_exit_callbacks();
+        if result.is_ok()
+            && normal_exit
+            && !preserve_integration
+            && self.state.lifecycle.confirmed_user_quit()
+        {
+            self.maintain_usage_ledger();
+        }
         self.state
             .backend
             .diagnostics
@@ -100,6 +107,31 @@ impl ServerHandle {
             );
         drop(self.service_owner);
         result
+    }
+
+    fn maintain_usage_ledger(&self) {
+        let backend = &self.state.backend;
+        match crate::services::storage::maintain_ledger(
+            &backend.configuration.config_path,
+            &backend.usage.ledger,
+        ) {
+            Ok(Some(result)) => backend.diagnostics.journal.event(
+                "info",
+                "usage_ledger_optimized",
+                &serde_json::json!(result),
+            ),
+            Ok(None) => (),
+            Err(_) => {
+                backend.diagnostics.journal.event(
+                    "warning",
+                    "usage_ledger_optimization_failed",
+                    &serde_json::Value::Null,
+                );
+                eprintln!(
+                    "EMP could not optimize its local usage ledger. Check Settings → Storage after restarting."
+                );
+            }
+        };
     }
 
     fn shutdown_inner(&mut self, preserve_integration: bool) -> Result<(), AppError> {
