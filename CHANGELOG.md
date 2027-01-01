@@ -8,29 +8,29 @@
 
 **本机应用与密钥**
 
-- **不打开网页也能使用 EMP。** 本机可信应用可复用当前会话来管理服务和调用模型。内置 Skill 已同步更新。
-- **「应用授权」改为「EMP Key」。** 在「设置 → 通用」创建密钥，默认仅允许调用模型。获得管理权限的客户端可更改设置，允许迁移时还能导出登录凭据和 API 密钥。旧授权保留原有权限。
-- **撤销密钥或本机会话失效后，已连接的客户端不能再用它发起新请求。** 同名授权可按权限和短标识区分。不同客户端使用各自的密钥导出时，确认码不再相互覆盖。
+- **不用打开网页。** 可信本机应用可管理服务、调用模型，接入方式见内置 Skill。
+- **「EMP Key」取代「应用授权」。** 在「设置 → 通用」创建，默认仅调用模型。管理权限可更改设置，允许迁移时还能导出登录凭据和 API 密钥。旧授权保留原有权限。
+- **撤销后，已有连接也不能再发起请求。** 不同客户端的导出确认码互不覆盖。
 
 **本机存储与年度回顾**
 
-- **减少新增调用记录的占用。** 不再重复保存部分空字段，续接索引只记录有关联的请求。已有调用明细会保留。
-- **正常退出时按需整理用量账本。** 首次整理大账本可能需要一些时间。在「设置 → 本机存储」可查看整理状态和上次释放的空间。
-- **每年 1 月 1 日至 10 日，在「统计」乘坐年度列车。** 默认回顾上一年，可直接跳到详细总览、打印或保存年度车票。回顾只读取本机用量，不读取对话正文。
+- **账本更省空间。** 保留已有明细，正常退出时按需整理。首次可能较慢，回收量见「本机存储」。
+- **1 月 1–10 日，在「统计」乘坐年度列车。** 可打印总览、保存车票。只读取本机用量，不读对话正文。
+- **旧版无法检查更新？** 等任务完成，正常退出 EMP 后手动安装新版 Core，无需删除配置。
 
 ### English
 
 **Local apps and keys**
 
-- **Use EMP without opening a browser.** Trusted apps on this computer can reuse your local session to manage services and call models. The built-in Skill describes both workflows.
-- **EMP Keys replace app authorizations.** Create a key in Settings → General. Keys allow model calls by default. Management access also lets clients change settings and, when migration is allowed, export logins and API keys. Existing authorizations keep their permissions.
-- **Revoked keys and expired or replaced sessions no longer allow new requests on open connections.** Use the permission and short ID to distinguish entries with the same name. Clients using separate keys no longer overwrite each other’s export confirmations.
+- **No browser needed.** Trusted local apps can manage services and call models. See the built-in Skill.
+- **EMP Keys replace app authorizations.** Keys in Settings → General allow model calls by default. Management access lets apps change settings and, if migration is allowed, export logins and API keys. Existing grants keep their permissions.
+- **Revoking a key blocks new requests on open connections.** Export confirmations no longer conflict across clients.
 
 **Local storage and annual recap**
 
-- **New call records take up less space.** EMP omits unused optional fields and only indexes continuation retries that reference another call. Existing call details are preserved.
-- **EMP optimizes the usage ledger when needed on normal quit.** The first pass may take longer for a large ledger. Settings → Storage shows the status and how much space the last pass freed.
-- **Take the annual train ride in Statistics from January 1 through 10.** The recap opens to the previous year. Skip to the detailed overview, print it or save your ticket. It uses local usage records, not conversation content.
+- **Smaller usage records.** EMP preserves details and optimizes storage on normal quit as needed. The first pass may take longer. See Storage for space freed.
+- **January 1–10: open Statistics for your annual recap.** Print the overview or save your ticket. The recap uses local usage data, not chat content.
+- **Can't check for updates on an older version?** Finish active tasks, quit EMP and install Core manually without deleting your settings.
 
 ## 0.18.1 (2026-12-31)
 
