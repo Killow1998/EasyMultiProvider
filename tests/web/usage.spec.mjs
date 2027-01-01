@@ -218,3 +218,107 @@ test('Auto Review stays distinct from a conversation on the same CPA route', asy
   await expect(rows).toHaveCount(1);
   await expect(rows).not.toContainText('Auto Review');
 });
+
+test.describe('Annual recap', () => {
+  test.use({timezoneId: 'Asia/Shanghai'});
+
+  test('U04 annual recap opens in the January window, keeps Statistics filters, and blocks an expired entry', async ({ page, empFactory, upstream }) => {
+    const emp = await empFactory({config:{
+      providers: ['first', 'second'].map(id => ({ id, name: `Recap ${id}`, base_url: `${upstream.url}/${id}/v1`,
+        protocol: 'responses', auth_mode: 'api_key', api_key: `fixture-${id}-key` })),
+      models: ['first', 'second'].map(id => ({ id: `${id}/billing-model`, provider: id,
+        upstream_id: 'billing-model', context_window: 64000, enabled: true })),
+    }});
+    const requests = [];
+    page.on('request', request => requests.push(new URL(request.url())));
+    await emp.login(page);
+    await sendUsage(emp, upstream, 'first/billing-model', 'recap-dated', '/first/v1/responses');
+    await sendUsage(emp, upstream, 'second/billing-model', 'recap-partial', '/second/v1/responses', true);
+    const calendar = await page.evaluate(() => {
+      const now = new Date();
+      const year = now.getFullYear();
+      const localInput = value => {
+        const date = new Date(value);
+        return new Date(value - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+      };
+      const midnight = (year, date = 1) => new Date(year, 0, date).getTime();
+      return {year, earlier: midnight(year - 1), start: midnight(year), open: midnight(year + 1),
+        close: midnight(year + 1, 11), next: midnight(year + 2),
+        from: localInput(now.getTime() - 3_600_000), until: localInput(now.getTime() + 3_600_000)};
+    });
+    const usageQuery = url => url.pathname === '/api/usage' && url.searchParams.get('series') === 'true';
+    const range = (start, end) => url => usageQuery(url) &&
+      Number(url.searchParams.get('start')) === start / 1000 && Number(url.searchParams.get('end')) === end / 1000;
+    const recapRequests = () => requests.filter(url => /^\/assets\/(annual-recap|recap-|copy-annual-recap)/.test(url.pathname) ||
+      (usageQuery(url) && Number(url.searchParams.get('end')) - Number(url.searchParams.get('start')) > 86_400 * 31));
+    await expect.poll(async () => (await emp.json(`/api/usage?series=true&start=${calendar.start / 1000}&end=${calendar.open / 1000}`)).totals)
+      .toMatchObject({requests: 2, reported_requests: 1, input_tokens: 10, output_tokens: 2});
+
+    await page.clock.setFixedTime(calendar.open - 1);
+    await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+    const stats = dialog(page);
+    const entry = stats.locator('[data-stats-recap]');
+    const from = stats.getByLabel('From', {exact: true});
+    const until = stats.getByLabel('Until', {exact: true});
+    await from.fill(calendar.from);
+    await until.fill(calendar.until);
+    await stats.getByRole('button', { name: 'Apply', exact: true }).click();
+    const service = stats.getByRole('combobox', { name: 'Service', exact: true });
+    await service.selectOption({ label: 'Recap first' });
+    await stats.getByRole('group', { name: 'View', exact: true }).getByRole('button', { name: 'Services', exact: true }).click();
+    await expect(serviceRow(page, 'Recap first').getByRole('cell').nth(1)).toHaveText('1');
+    await expect(entry).toBeHidden();
+    expect(recapRequests()).toHaveLength(0);
+
+    await page.clock.setFixedTime(calendar.open);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(entry).toBeVisible();
+    expect(recapRequests()).toHaveLength(0);
+    const annualRead = page.waitForResponse(response => range(calendar.start, calendar.open)(new URL(response.url())));
+    await entry.click();
+    const recap = page.getByRole('dialog', { name: 'Annual recap', exact: true });
+    expect((await annualRead).status()).toBe(200);
+    const recapYear = recap.getByRole('spinbutton', { name: 'Recap year', exact: true });
+    await expect(recapYear).toHaveValue(String(calendar.year));
+    await expect(recapYear).toHaveAttribute('max', String(calendar.year));
+    await recap.getByRole('button', { name: 'Skip the journey', exact: true }).click();
+    const metrics = recap.locator('.annual-metrics strong');
+    await expect(metrics.nth(0)).toHaveAttribute('title', '2');
+    await expect(metrics.nth(1)).toHaveAttribute('title', '12');
+    await expect(metrics.nth(2)).toHaveAttribute('title', '—');
+    await recap.getByRole('button', { name: 'Previous stop', exact: true }).click();
+    const file = page.waitForEvent('download');
+    await recap.getByRole('button', { name: 'Save ticket', exact: true }).click();
+    expect((await file).suggestedFilename()).toBe(`EMP-${calendar.year}-ticket.png`);
+
+    await recapYear.fill(String(calendar.year + 1));
+    await recap.getByRole('button', { name: 'Apply', exact: true }).click();
+    await expect(recap.getByRole('button', { name: 'Save ticket', exact: true })).toBeVisible();
+    const changeYear = page.waitForResponse(response => range(calendar.earlier, calendar.start)(new URL(response.url())));
+    await recapYear.fill(String(calendar.year - 1));
+    await recap.getByRole('button', { name: 'Apply', exact: true }).click();
+    expect((await changeYear).status()).toBe(200);
+    await expect(recap.locator('[data-recap-story]')).toHaveAttribute('aria-busy', 'false');
+    expect((await emp.json(`/api/usage?series=true&start=${calendar.earlier / 1000}&end=${calendar.start / 1000}`)).totals.requests).toBe(0);
+    await expect(recap.getByRole('button', { name: 'Save ticket', exact: true })).toHaveCount(0);
+    expect(requests.some(range(calendar.open, calendar.next))).toBe(false);
+    await page.keyboard.press('Escape');
+    await expect(recap).toBeHidden();
+    await expect(service).toHaveValue('provider:first');
+    await expect(serviceRow(page, 'Recap first').getByRole('cell').nth(1)).toHaveText('1');
+    await expect(from).toHaveValue(calendar.from);
+    await expect(until).toHaveValue(calendar.until);
+
+    await page.clock.setFixedTime(calendar.close - 1);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(entry).toBeVisible();
+    const requestsBeforeExpiry = recapRequests().map(url => url.href);
+    await page.clock.setFixedTime(calendar.close);
+    await entry.evaluate(button => button.click());
+    await expect(entry).toBeHidden();
+    await expect(recap).toHaveCount(0);
+    await stats.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(serviceRow(page, 'Recap first').getByRole('cell').nth(1)).toHaveText('1');
+    expect(recapRequests().map(url => url.href)).toEqual(requestsBeforeExpiry);
+  });
+});

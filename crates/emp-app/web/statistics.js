@@ -1,3 +1,7 @@
+function latestAnnualRecapYear(now = new Date()) {
+  return now.getMonth() === 0 && now.getDate() <= 10 ? now.getFullYear() - 1 : null;
+}
+
 function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callReports,serviceName,periodPickerHtml,registerPeriodPicker,periodPickers,refreshPeriod,loadDiagnostics,loadSupportReport}) {
   const {number,seconds,tps,rate,outcomes,bindOutcomes} = callReports;
   const chart=createPerformanceChart({esc,tr,getLanguage,number,seconds,tps});
@@ -5,19 +9,30 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
   const usage=createUsageData({tr,esc,number,serviceName});
   const bills=createSessionBills({api,tr,esc,number,getLanguage});
   let root=null, query=null, report=null, view='overview', metric='tokens', grouping='none', filters={}, dispose=() => {}, timer=null;
+  let annualRecap = null;
   const options = rows => rows.map(([id,label])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('');
   function filterHtml() {
     const state=getState();
     const services=[['',tr("reports.all_services")],['account:@native','Native'],...(state.accounts || []).filter(a=>!a.native).map(a=>['account:'+a.id,a.name || serviceName(a.id)]),...(state.providers || []).map(p=>['provider:'+p.id,p.name || serviceName(p.id)])];
     return `<div class="call-toolbar"><select data-stats-filter="service" aria-label="${tr("reports.service")}">${options(services)}</select><select data-stats-filter="category" aria-label="${tr("reports.service_type")}">${options([['',tr("reports.all_types")],['native','Codex · Native'],['subscription',tr("reports.codex_subscription")],['external',tr("reports.external_providers")],['unknown',tr("reports.unlinked")]])}</select><select data-stats-filter="model" aria-label="${tr("reports.model")}">${options([['',tr("reports.all_models")],...callReports.modelOptions(state, row => row.id)])}</select><select data-stats-filter="state" aria-label="${tr("reports.status")}">${options([['',tr("reports.all_states")],['completed',tr("reports.completed_2")],['failed',tr("reports.failed_2")],['interrupted',tr("reports.interrupted_2")],['cancelled',tr("reports.disconnected_2")],['recovery_required',tr("reports.history_resend_requested")],['unknown',tr("reports.outcome_not_recorded")]])}</select><input data-stats-filter="session" aria-label="${tr("reports.session_id")}" placeholder="${tr("reports.session_id")}"></div>`;
   }
+  function syncRecapEntry() {
+    const available = latestAnnualRecapYear() !== null;
+    if (root) root.querySelector('[data-stats-recap-entry]').hidden = !available;
+    if (!available) annualRecap?.abort();
+    return available;
+  }
   function stop() {
+    window.removeEventListener('focus', syncRecapEntry);
+    document.removeEventListener('visibilitychange', syncRecapEntry);
+    annualRecap?.abort(); annualRecap=null;
     query?.cancel(); query=null; dispose(); dispose=()=>{}; facts.stop(); bills.stop();
     if (timer !== null) clearTimeout(timer); timer=null;
     delete periodPickers.presentation_stats; root=null; report=null;
   }
   function render(refresh=false) {
     if (!root || root.ownerDocument.querySelector('.call-outcome-dialog[open]')) return;
+    syncRecapEntry();
     dispose(); dispose=()=>{};
     const content=root.querySelector('[data-stats-content]');
     const focused=content.contains(document.activeElement) ? document.activeElement : null;
@@ -72,9 +87,30 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
     },200);
     return true;
   }
+  async function openRecap(button) {
+    if (!syncRecapEntry() || annualRecap) return;
+    const controller = new AbortController(), selectedRoot = root;
+    annualRecap = controller;
+    button.disabled = true;
+    try {
+      const {openAnnualRecap} = await import('/assets/annual-recap.js');
+      await openAnnualRecap(selectedRoot, {api, tr, esc, language:getLanguage(), signal:controller.signal});
+    } catch {
+      if (root === selectedRoot && !controller.signal.aborted) selectedRoot.querySelector('[data-recap-load-status]').textContent = tr('reports.annual_recap_load_failed');
+    } finally {
+      if (annualRecap === controller) annualRecap = null;
+      if (root === selectedRoot) {
+        button.disabled = false;
+        if (syncRecapEntry()) button.focus({preventScroll:true});
+      }
+    }
+  }
   function open() {
-    openModal(tr("statistics"),`<div id="presentation_stats">${periodPickerHtml('presentation_stats',['1h','1d','7d','30d'])}${filterHtml()}<div class="report-tabs" role="group" aria-label="${tr("reports.view")}">${[['overview',tr("reports.overview")],['services',tr("services_title")],['models',tr("models_routes")],['sessions',tr("reports.sessions")],['calls',tr("reports.calls")]].map(([id,label])=>`<button type="button" class="secondary" data-stats-view="${id}" aria-pressed="false">${label}</button>`).join('')}</div><p class="report-status" data-report-status role="status" aria-live="polite"></p><div data-stats-content></div><details class="diagnostics-details"><summary>${tr("reports.system_diagnostics")}</summary><div class="toolbar"><button type="button" class="secondary" data-icon="refresh" onclick="loadDiagnostics();loadSupportReport()">${tr("refresh")}</button><button type="button" class="secondary" data-icon="download" onclick="downloadSupportReport()">${tr("reports.download_redacted_report")}</button></div><div id="support_report"></div><div id="diagnostics_summary"></div><div id="health_summary"></div><div id="diagnostics_records"></div></details></div>`,'',null);
+    openModal(tr("statistics"),`<div id="presentation_stats">${periodPickerHtml('presentation_stats',['1h','1d','7d','30d'])}${filterHtml()}<div class="toolbar" data-stats-recap-entry hidden><button type="button" class="secondary" data-stats-recap>${tr("reports.annual_recap")}</button><span class="muted" data-recap-load-status role="status"></span></div><div class="report-tabs" role="group" aria-label="${tr("reports.view")}">${[['overview',tr("reports.overview")],['services',tr("services_title")],['models',tr("models_routes")],['sessions',tr("reports.sessions")],['calls',tr("reports.calls")]].map(([id,label])=>`<button type="button" class="secondary" data-stats-view="${id}" aria-pressed="false">${label}</button>`).join('')}</div><p class="report-status" data-report-status role="status" aria-live="polite"></p><div data-stats-content></div><details class="diagnostics-details"><summary>${tr("reports.system_diagnostics")}</summary><div class="toolbar"><button type="button" class="secondary" data-icon="refresh" onclick="loadDiagnostics();loadSupportReport()">${tr("refresh")}</button><button type="button" class="secondary" data-icon="download" onclick="downloadSupportReport()">${tr("reports.download_redacted_report")}</button></div><div id="support_report"></div><div id="diagnostics_summary"></div><div id="health_summary"></div><div id="diagnostics_records"></div></details></div>`,'',null);
     root=$('presentation_stats'); filters={}; view='overview'; metric='tokens'; grouping='none';
+    syncRecapEntry();
+    window.addEventListener('focus', syncRecapEntry);
+    document.addEventListener('visibilitychange', syncRecapEntry);
     root.querySelector('.period-custom').append(root.querySelector('[data-report-status]'));
     const selectedRoot=root;
     query=createReportQuery({
@@ -104,6 +140,10 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
       }
       if (button.dataset.statsMetric) metric=button.dataset.statsMetric;
       render();
+    };
+    root.querySelector('[data-stats-recap]').onclick=event=>{
+      root.querySelector('[data-recap-load-status]').textContent='';
+      void openRecap(event.currentTarget);
     };
     root.querySelector('.diagnostics-details').addEventListener('toggle',event=>{if (event.target.open) {void loadDiagnostics();void loadSupportReport();}});
     registerPeriodPicker('presentation_stats','1d',()=>load());

@@ -248,6 +248,12 @@ records and any token usage reported upstream.
 
 - Historical and live token usage by time, account, and Provider.
 - API-equivalent cost estimates with daily price updates.
+- **Statistics → Annual recap** is available January 1–10 in the browser’s local time.
+  It opens to the previous calendar year; you can also choose an earlier year.
+  View this EMP instance’s recorded usage with the arrow keys or autoplay, or skip to
+  Detailed overview. Statistics filters do not affect the recap. Use **Save ticket**
+  to export a PNG without account or model names.
+  Missing usage is marked, and the recap does not read conversation content.
 - **Statistics > Session bills**: search by session name or ID, sort by recent
   activity, tokens or estimated USD, and expand model usage and cache reads/writes.
   Auto Review, Sidechat and subagent usage belongs to the main conversation, with
