@@ -58,6 +58,26 @@ VPS 使用独立的 `empt-server`，无需安装 EMP Core、桌面模组或 Code
 empt-server backup --state /var/lib/emp-team --to /path/to/EMP-team.empteam
 ```
 
+### 定时备份（可选）
+
+Linux 上可使用 [systemd 定时器](../packaging/systemd/empt-server-backup.timer) 每天按服务器本地时间 03:30 运行一次。关机期间错过的任务会在定时器恢复后补做一次。无需停止团队服务。备份与数据库仍在同一台机器上，不能代替异地备份。
+
+先按现有部署核对 [服务文件](../packaging/systemd/empt-server-backup.service) 中的用户、环境文件、程序和数据目录。环境文件复用原空间密码，权限设为 `0600`，不要把密码写进命令或单元文件。备份目录须单独使用，修改时同时调整 `WorkingDirectory` 和 `ReadWritePaths`。下面以服务用户 `emp-team` 为例，在源码根目录以管理员身份执行：
+
+```sh
+install -d -m 0700 -o emp-team /var/backups/empt-server-auto
+install -D -m 0755 packaging/systemd/empt-server-backup /usr/local/libexec/empt-server-backup
+install -m 0644 packaging/systemd/empt-server-backup.service packaging/systemd/empt-server-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl start empt-server-backup.service
+```
+
+确认备份可以还原到空目录后，再运行 `systemctl enable --now empt-server-backup.timer`。用 `systemctl list-timers empt-server-backup.timer` 查看下次运行时间，用 `journalctl -u empt-server-backup.service` 查看执行结果。要停止后续备份，运行 `systemctl disable --now empt-server-backup.timer`。
+
+[备份脚本](../packaging/systemd/empt-server-backup) 调用 `empt-server backup`，按 UTC 时间生成 `auto-YYYYMMDDTHHMMSSZ.empteam`。成功后保留本次和最近六份更早的自动备份；失败时不轮换。手动导出的文件请放在其他目录。为快照预留 `/var/tmp` 空间，并为轮换前的第八份文件预留磁盘空间。
+
+### 还原备份
+
 在目标 VPS 上设置与原空间相同的 `EMP_TEAM_SPACE_PASSWORD`，恢复到空目录后再启动服务和 HTTPS 反向代理。
 
 ```sh

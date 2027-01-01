@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+export LC_ALL=C
+umask 077
+server=${1:?missing empt-server binary}
+state=${2:?missing workspace state directory}
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+backup="auto-$stamp.empteam"
+"$server" backup --state "$state" --to "./$backup"
+
+previous=()
+for file in auto-*.empteam; do
+    if [[ $file =~ ^auto-[0-9]{8}T[0-9]{6}Z\.empteam$ && $file < $backup && -f $file && ! -L $file ]]; then
+        previous+=("$file")
+    fi
+done
+if (( ${#previous[@]} > 6 )); then
+    rm -- "${previous[@]:0:${#previous[@]}-6}"
+fi
