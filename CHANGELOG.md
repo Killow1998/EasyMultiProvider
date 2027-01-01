@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.18.3 (2027-01-01)
+
+### 中文
+
+**使用与更新**
+
+- **年度回顾不再单占一行。** 1 月 1–10 日，从「统计」标题旁进入。用量不完整时，点详细总览里的「?」查看说明，车票上不再印出这些说明。
+- **更新时少一次重试。** 新版启动后，刚到的模型请求会短暂等待更新确认。未能确认时仍会提示稍后重试。
+- **旧版无法检查更新？** 等任务结束后正常退出 EMP，手动安装新版 Core 即可，无需删除配置。
+
+**团队空间**
+
+- **预算核对减少等待。** 读取待上报用量时，不必再等无关的团队设置写入。预算仍由团队服务器核对。
+- **团队空间模组 0.11.5 单独更新。** 核对失败时，诊断日志可区分本机通信、用量补报和服务器查询。无需升级团队服务器。
+
+### English
+
+**Using and updating EMP**
+
+- **Annual recap now sits beside the Statistics title.** Open it January 1–10. If usage is incomplete, select ? in Detailed overview for details. These notes no longer appear on tickets.
+- **Fewer retries during updates.** Model requests that arrive as the new version starts wait briefly for confirmation. If the update remains unconfirmed, EMP still asks you to retry.
+- **Can't check for updates on an older version?** Finish active tasks, quit EMP and install Core manually. Keep your settings.
+
+**Team workspace**
+
+- **Less waiting for budget checks.** Reading pending usage no longer waits for unrelated workspace settings to be saved. The team server still checks the budget.
+- **Team module 0.11.5 is a separate update.** Diagnostics for failed budget checks now distinguish local communication, pending usage delivery and server queries. No team server update is required.
+
 ## 0.18.2 (2027-01-01)
 
 ### 中文
