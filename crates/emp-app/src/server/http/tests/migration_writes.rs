@@ -348,6 +348,7 @@ fn migration_exports_match_wire_and_consume_confirmation_once() {
             .state
             .sessions
             .issue_export_confirmation(
+                &fixture.server.session_token(),
                 crate::http::auth::EXPORT_CONFIRMATION_OPERATION,
                 system_now() - 61.0,
             )
@@ -360,6 +361,190 @@ fn migration_exports_match_wire_and_consume_confirmation_once() {
         )
         .await;
         assert_eq!(value["error"]["code"], "export_confirmation_required");
+    });
+}
+
+async fn stall_migration_body(fixture: &Fixture, request: &[u8], body: &str) -> TcpStream {
+    let state = fixture.server.state.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::tests::wait_for(&Deadline::after(wire_timeout()), || {
+            state.lifecycle.updates().active_for_test() == 0
+        });
+    })
+    .await
+    .unwrap();
+    let mut client = TcpStream::connect(fixture.server.local_addr())
+        .await
+        .unwrap();
+    client
+        .write_all(&request[..request.len() - body.len()])
+        .await
+        .unwrap();
+    let state = fixture.server.state.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::tests::wait_for(&Deadline::after(wire_timeout()), || {
+            state.lifecycle.updates().active_for_test() == 1
+        });
+    })
+    .await
+    .unwrap();
+    client
+}
+
+async fn finish_stalled_migration(mut client: TcpStream, body: &str, status: u16) -> Value {
+    let reply = timeout(wire_timeout().duration(), async {
+        client.write_all(body.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        reply
+    })
+    .await
+    .unwrap();
+    assert_status(&reply, status);
+    json_body(&reply)
+}
+
+#[test]
+fn migration_stalled_export_rejects_rotated_session() {
+    with_fixture(source, async |fixture| {
+        let body = json!({
+            "confirmation":confirmation(fixture).await, "password":PASSWORD,
+            "selections":selection("source"),
+        })
+        .to_string();
+        let request = wire(fixture, "export", true, body.as_bytes());
+        let client = stall_migration_body(fixture, &request, &body).await;
+        fixture.server.state.sessions.rotate(system_now()).unwrap();
+
+        let rejected = finish_stalled_migration(client, &body, 401).await;
+        assert_eq!(
+            rejected["error"]["message"],
+            "management session is required"
+        );
+        assert!(rejected.get("bundle").is_none());
+
+        let exported = post(
+            fixture,
+            "export",
+            json!({
+                "confirmation":confirmation(fixture).await, "password":PASSWORD,
+                "selections":selection("source"),
+            }),
+            200,
+        )
+        .await;
+        verify_payload(
+            &STANDARD
+                .decode(exported["bundle"].as_str().unwrap())
+                .unwrap(),
+        );
+    });
+}
+
+#[test]
+fn migration_stalled_export_rejects_confirmation_expired_during_body_read() {
+    use crate::http::auth::{EXPORT_CONFIRMATION_LIFETIME_SECONDS, EXPORT_CONFIRMATION_OPERATION};
+
+    with_fixture(source, async |fixture| {
+        let expires_at = system_now()
+            + test_timeout(Duration::from_secs(2))
+                .duration()
+                .as_secs_f64();
+        let confirmation = fixture
+            .server
+            .state
+            .sessions
+            .issue_export_confirmation(
+                &fixture.server.session_token(),
+                EXPORT_CONFIRMATION_OPERATION,
+                expires_at - EXPORT_CONFIRMATION_LIFETIME_SECONDS,
+            )
+            .unwrap();
+        let body = json!({
+            "confirmation":confirmation, "password":PASSWORD,
+            "selections":selection("source"),
+        })
+        .to_string();
+        let request = wire(fixture, "export", true, body.as_bytes());
+        let client = stall_migration_body(fixture, &request, &body).await;
+        let remaining = expires_at - system_now();
+        assert!(
+            remaining > 0.0,
+            "the confirmation must be live when the request is admitted"
+        );
+        tokio::time::sleep(Duration::from_secs_f64(remaining) + Duration::from_millis(20)).await;
+        assert!(system_now() >= expires_at);
+
+        let rejected = finish_stalled_migration(client, &body, 403).await;
+        assert_eq!(rejected["error"]["code"], "export_confirmation_required");
+        assert!(rejected.get("bundle").is_none());
+    });
+}
+
+#[test]
+fn migration_stalled_lan_start_rejects_revoked_management_key() {
+    use crate::services::emp_keys::Permission;
+
+    with_fixture(source, async |fixture| {
+        let keys = &fixture.server.state.backend.emp_keys;
+        let issued =
+            serde_json::to_value(keys.issue(None, Permission::ManagementAndModel).unwrap())
+                .unwrap();
+        let authorization = format!(
+            "Authorization: Bearer {}",
+            issued["api_key"].as_str().unwrap()
+        );
+        let address = fixture.server.local_addr();
+        let issue = json_request(
+            fixture.port(),
+            "/api/migration/export/confirm",
+            &[&authorization],
+            b"{}",
+        );
+        let reply = assert_wire(address, &issue, false, 200).await;
+        let body = json!({
+            "confirmation":json_body(&reply)["confirmation"], "address":"127.0.0.1",
+            "selections":selection("source"),
+        })
+        .to_string();
+        let request = json_request(
+            fixture.port(),
+            "/api/migration/lan/start",
+            &[&authorization],
+            body.as_bytes(),
+        );
+        let waiting = json_body(&assert_wire(address, &request, false, 200).await);
+        assert_eq!(waiting["status"], "waiting");
+        assert_eq!(
+            post(fixture, "lan/cancel", json!({}), 200).await["status"],
+            "cancelled"
+        );
+
+        let reply = assert_wire(address, &issue, false, 200).await;
+        let body = json!({
+            "confirmation":json_body(&reply)["confirmation"], "address":"127.0.0.1",
+            "selections":selection("source"),
+        })
+        .to_string();
+        let request = json_request(
+            fixture.port(),
+            "/api/migration/lan/start",
+            &[&authorization],
+            body.as_bytes(),
+        );
+        let client = stall_migration_body(fixture, &request, &body).await;
+        keys.revoke(issued["key"]["id"].as_str().unwrap().parse().unwrap())
+            .unwrap();
+
+        let rejected = finish_stalled_migration(client, &body, 401).await;
+        assert_eq!(
+            rejected["error"]["message"],
+            "management session is required"
+        );
+        assert_eq!(
+            post(fixture, "lan/status", json!({}), 200).await["status"],
+            "idle"
+        );
     });
 }
 

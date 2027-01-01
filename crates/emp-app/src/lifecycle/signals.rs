@@ -53,6 +53,12 @@ impl ExitSignals {
     pub(super) fn external_exit(&self) -> bool {
         self.external.load(Ordering::Acquire)
     }
+
+    pub(super) fn finish(self) -> bool {
+        let external = Arc::clone(&self.external);
+        drop(self);
+        !external.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for ExitSignals {

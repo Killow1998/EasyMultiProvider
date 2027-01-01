@@ -53,6 +53,18 @@ fn cli_reads_one_running_core_without_rotating_the_browser_or_refreshing_quota()
     assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(status["management"]["version"], 1);
     assert_eq!(status["skill"], "/skill/SKILL.md");
+    let access = get(&["session"]);
+    assert_eq!(access["origin"], format!("http://127.0.0.1:{}", emp.port));
+    assert!(access["expires_in"].as_u64().unwrap() > 0);
+    assert!(access["session"] == emp.session);
+    let mut no_json = workspace.command();
+    no_json
+        .args(["session", "--port", &emp.port.to_string(), "--config"])
+        .arg(&workspace.config_path);
+    let output = OwnedChild::output(no_json, deadline()).unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(&emp.session));
     let services = get(&["providers", "list"]);
     assert!(
         services["services"]
@@ -165,6 +177,19 @@ fn shared_launch_reuses_the_verified_owner_without_enabling_codex_or_printing_a_
     let duplicate = OwnedChild::output(second, deadline()).unwrap();
     assert!(duplicate.status.success());
     assert_eq!(workspace.read_codex_config(), before);
+    let access = query(&workspace, port, &["session"], true);
+    let original_session = access["session"].as_str().unwrap();
+    assert_eq!(
+        support::http(
+            port,
+            "GET",
+            "/api/config",
+            &[("X-EMP-Session", original_session)],
+            b"",
+        )
+        .status,
+        200
+    );
     #[cfg(unix)]
     {
         let opened = workspace.root.join("home/opened");
@@ -195,6 +220,7 @@ fn shared_launch_reuses_the_verified_owner_without_enabling_codex_or_printing_a_
             support::http(port, "POST", "/api/session", &headers, b"{}").status,
             200
         );
+        assert!(query(&workspace, port, &["session"], true)["session"] != original_session);
     }
     let session = emp_state::web_session::load_web_session(
         &workspace.root.join("state/web-session.json"),

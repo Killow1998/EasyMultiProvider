@@ -32,10 +32,16 @@ subscription route. Paid Native keeps its native image tools. Restart Codex
 Runtime to load the tool; existing chats and sign-in stay in place.
 [Sign-in and image routing](gateway.md#codex-image-tools-with-an-emp-local-key).
 
-The **EMP local key** connects Codex to EMP. It differs from the **EMP Gateway Key**
-for other clients. Install Device Gateway to create separate keys and revoke
-them by device. Changing Native does not change the gateway key.
-[Connect a client](gateway.md)
+The **EMP local key** connects Codex to EMP. It is not a management credential.
+Other trusted local clients can use your existing session. For a client that
+requires an API key, open **Settings → General → EMP Keys**. The default
+is model access only. Copy the Key at creation; it won't be shown again.
+Only give trusted clients management access. They can change settings and,
+if migration is allowed, export login credentials and API keys. Revoking
+the EMP Key does not invalidate credentials already exported.
+
+Use [Device Gateway](gateway.md) for separate device usage and revocation.
+Changing Native does not change the gateway key.
 
 ## Providers
 
@@ -242,6 +248,12 @@ records and any token usage reported upstream.
 
 - Historical and live token usage by time, account, and Provider.
 - API-equivalent cost estimates with daily price updates.
+- **Statistics → Annual recap** is available January 1–10 in the browser’s local time.
+  It opens to the previous calendar year; you can also choose an earlier year.
+  View this EMP instance’s recorded usage with the arrow keys or autoplay, or skip to
+  Detailed overview. Statistics filters do not affect the recap. Use **Save ticket**
+  to export a PNG without account or model names.
+  Missing usage is marked, and the recap does not read conversation content.
 - **Statistics > Session bills**: search by session name or ID, sort by recent
   activity, tokens or estimated USD, and expand model usage and cache reads/writes.
   Auto Review, Sidechat and subagent usage belongs to the main conversation, with
@@ -511,7 +523,7 @@ service identity. [What is cached](sidechat-history.md#destination-budget-and-re
 
 If EMP is running, use `EMP status`, `EMP providers list`, `EMP models list`, `EMP accounts list`, `EMP quota`, `EMP usage` or `EMP modules list`. Add `--json` for scripts. [CLI reference](cli.md)
 
-To share EMP with other apps, run `EMP serve --shared`. This starts or reuses the matching local service without printing a sign-in link or enabling a new Codex integration. To sign in later, run `EMP serve --shared --open-browser` and choose **Settings → General → App authorizations**. As with the tray action, signing in renews the browser session without changing existing grants or Gateway Keys. [Connecting an app](shared-management-api.md)
+To share EMP with other apps, run `EMP serve --shared`. This starts or reuses the matching local service without opening a browser or enabling a new Codex integration. Add `--open-browser` if you want the WebUI. Signing in renews the browser session without changing EMP Keys or Gateway Keys. [Connecting an app](shared-management-api.md)
 
 Packaged builds can also run explicitly as a service.
 

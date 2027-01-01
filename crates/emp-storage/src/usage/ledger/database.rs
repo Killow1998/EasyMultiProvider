@@ -64,6 +64,16 @@ impl Paths {
         }
         Ok(Files { main, wal, shm })
     }
+
+    pub fn disk_bytes(&self) -> Result<u64> {
+        let mut total = 0;
+        for file in [&self.main, &self.wal, &self.shm, &self.journal] {
+            if regular_file(file)?.is_some() {
+                total += fs::metadata(file)?.len();
+            }
+        }
+        Ok(total)
+    }
 }
 
 fn regular_file(path: &Path) -> io::Result<Option<FileIdentity>> {
@@ -105,7 +115,7 @@ pub(super) fn private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open(path: &Path, flags: OpenFlags) -> io::Result<Connection> {
+pub(super) fn open(path: &Path, flags: OpenFlags) -> io::Result<Connection> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Missing database directory"))?;
@@ -210,43 +220,6 @@ fn set_journal(connection: &Connection, mode: &str) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-impl super::UsageLedger {
-    pub fn compact_offline(path: &Path) -> Result<serde_json::Value> {
-        let paths = Paths::new(path.to_owned());
-        if paths.inspect()?.main.is_none() {
-            return Err(UsageError);
-        }
-        let disk_bytes = || -> Result<u64> {
-            let mut total = 0u64;
-            for file in [&paths.main, &paths.wal, &paths.shm, &paths.journal] {
-                if regular_file(file)?.is_some() {
-                    total += fs::metadata(file)?.len();
-                }
-            }
-            Ok(total)
-        };
-        let before_bytes = disk_bytes()?;
-        let mut db = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-        let check = |db: &Connection| -> Result<()> {
-            if db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? != "ok" {
-                return Err(UsageError);
-            }
-            Ok(())
-        };
-        check(&db)?;
-        super::sessions::compact(&mut db)?;
-        db.execute_batch("VACUUM")?;
-        check(&db)?;
-        db.close().map_err(|_| UsageError)?;
-        let after_bytes = disk_bytes()?;
-        Ok(
-            serde_json::json!({"before_bytes":before_bytes,"after_bytes":after_bytes,"reclaimed_bytes":before_bytes.saturating_sub(after_bytes)}),
-        )
-    }
 }
 
 pub fn backup_usage_database(source: &Path, target: &Path) -> io::Result<bool> {

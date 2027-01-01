@@ -139,13 +139,14 @@ async fn sideband(
         .map_err(EntryError::reply)?
         .clone();
     let prepare_state = Arc::clone(&state);
-    let prepared = run_blocking(move || {
+    let (prepared, credential) = run_blocking(move || {
         let mut head = raw.request();
         let now = system_now();
         let source = request_source(head, &prepare_state, now, Some(peer.ip()), None);
         head.source = Some(&source);
         let call_id = percent_decode(&head.raw_path()[SIDEBAND_PREFIX.len()..], false);
-        sideband::prepare_sideband(head, &call_id, &prepare_state, now)
+        let prepared = sideband::prepare_sideband(head, &call_id, &prepare_state, now)?;
+        Ok::<_, HttpReply>((prepared, source.socket_credential))
     })
     .await
     .map_err(|_| EntryError::internal().reply())??;
@@ -162,7 +163,7 @@ async fn sideband(
         Some(prepared.permit),
         move |io, _, _| async move {
             if let Some(io) = io {
-                sideband::relay::run(&state, upstream, io, &[], maximum).await;
+                sideband::relay::run(&state, upstream, io, &[], maximum, credential).await;
             } else {
                 upstream.close(1001, "downstream disconnected").await;
             }

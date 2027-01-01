@@ -505,13 +505,13 @@ impl Fixture {
                 Ok(JsonReply::new(200, json!({"language":body.language}).to_string().into_bytes()))
             }))
             .route("/api/migration/export/confirm", post(
-                |_access: RequestAccess, _session: ManagementSession, State(state): State<Arc<crate::app::ServerState>>, _body: JsonBody| async move {
-                    issue_export_confirmation(&state, system_now())
+                |_access: RequestAccess, session: ManagementSession, State(state): State<Arc<crate::app::ServerState>>, _body: JsonBody| async move {
+                    issue_export_confirmation(&state, &session.identity(), system_now())
                 }
             ))
             .route("/api/migration/export", post(
-                |_access: RequestAccess, _session: ManagementSession, State(state): State<Arc<crate::app::ServerState>>, JsonBody(body): JsonBody| async move {
-                    consume_export_confirmation(&state, body["confirmation"].as_str().unwrap_or_default(), "/api/migration/export", system_now())?;
+                |_access: RequestAccess, session: ManagementSession, State(state): State<Arc<crate::app::ServerState>>, JsonBody(body): JsonBody| async move {
+                    consume_export_confirmation(&state, &session.identity(), body["confirmation"].as_str().unwrap_or_default(), "/api/migration/export", system_now())?;
                     Ok::<_, EntryError>(JsonReply::new(200, b"{}".to_vec()))
                 }
             ))
@@ -2114,6 +2114,64 @@ fn bootstrap_and_export_confirmations_are_consumed_once() {
             let rejected = exchange_wire(address, &export(&good), false).await;
             assert_confirmation_required(&rejected);
         }
+    });
+}
+
+#[test]
+fn export_confirmations_are_independent_for_session_and_key() {
+    Fixture::new().run(async |fixture, address| {
+        use crate::services::emp_keys::Permission;
+
+        let issued = serde_json::to_value(
+            fixture
+                .server
+                .state
+                .backend
+                .emp_keys
+                .issue(None, Permission::ManagementAndModel)
+                .unwrap(),
+        )
+        .unwrap();
+        let key = format!(
+            "Authorization: Bearer {}",
+            issued["api_key"].as_str().unwrap()
+        );
+        let session = fixture.session();
+        let issue = async |header: &str| {
+            let wire = json_request(
+                fixture.port(),
+                "/api/migration/export/confirm",
+                &[header],
+                b"{}",
+            );
+            json_body(&assert_wire(address, &wire, false, 200).await)["confirmation"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let export = async |header: &str, confirmation: &str, status| {
+            let wire = json_request(
+                fixture.port(),
+                "/api/migration/export",
+                &[header],
+                json!({"confirmation":confirmation}).to_string().as_bytes(),
+            );
+            assert_wire(address, &wire, false, status).await;
+        };
+        let local = issue(&session).await;
+        let remote = issue(&key).await;
+        export(&session, &local, 200).await;
+        export(&key, &remote, 200).await;
+
+        let local = issue(&session).await;
+        export(&key, &local, 403).await;
+        export(&session, &local, 200).await;
+
+        let local = issue(&session).await;
+        let remote = issue(&key).await;
+        export(&key, &local, 403).await;
+        export(&key, &remote, 403).await;
+        export(&session, &local, 200).await;
     });
 }
 

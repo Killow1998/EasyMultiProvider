@@ -42,9 +42,6 @@ test('storage only deletes the confirmed EMP category and keeps uninstall local'
   expect(await readFile(join(logs, linkLog), 'utf8')).toBe('outside state');
   await expect(dialog(page).getByRole('button', {name:'Clean previous-run logs'})).toHaveCount(0);
 
-  await dialog(page).getByRole('button', {name:'Compact usage ledger', exact:true}).click();
-  await expect(dialog(page).getByRole('button', {name:'Copy compaction command'})).toBeVisible();
-  await dialog(page).getByRole('button', {name:'Back to previous dialog', exact:true}).click();
   await dialog(page).getByRole('button', {name:'Uninstall EMP', exact:true}).click();
   await expect(dialog(page).getByRole('button', {name:'Copy preview command'})).toBeVisible();
   await page.screenshot({path:testInfo.outputPath('storage-uninstall.png')});

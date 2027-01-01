@@ -84,7 +84,9 @@ fn execute(state: &ServerState, action: Action) -> Option<String> {
     if action == Action::Quit {
         return match crate::services::shutdown::prepare_quit(None, state, 0) {
             Ok(()) => {
-                state.request_shutdown();
+                state
+                    .lifecycle
+                    .stop(crate::server::ShutdownReason::UserQuit);
                 None
             }
             Err(error) => Some(error.code.unwrap_or("quit_failed").to_owned()),

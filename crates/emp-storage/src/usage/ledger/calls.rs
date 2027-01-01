@@ -7,6 +7,12 @@ fn recovery_sql(prior: &str) -> String {
     include_str!("calls/recovery.sql").replace("{prior}", prior)
 }
 
+const CREATE_RECOVERY_INDEX: &str = "CREATE INDEX IF NOT EXISTS call_recovery_from
+    ON call_records(operation, CAST(CASE WHEN json_valid(facts)
+        THEN json_extract(facts,'$.continuation_recovery_from') END AS TEXT))
+    WHERE CAST(CASE WHEN json_valid(facts)
+        THEN json_extract(facts,'$.continuation_recovery_from') END AS TEXT) IS NOT NULL;";
+
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS aggregate_bindings (caller TEXT NOT NULL, thread TEXT NOT NULL, model TEXT NOT NULL, owner TEXT NOT NULL, source TEXT, PRIMARY KEY(caller,thread,model));
@@ -20,16 +26,28 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             scope TEXT NOT NULL, event_id TEXT NOT NULL, payload TEXT NOT NULL,
             PRIMARY KEY(scope,event_id));
         CREATE INDEX IF NOT EXISTS call_period ON call_records(started_at);
-        CREATE INDEX IF NOT EXISTS call_session ON call_records(session_id);
-        CREATE INDEX IF NOT EXISTS call_recovery_from
-            ON call_records(operation, CAST(CASE WHEN json_valid(facts)
-                THEN json_extract(facts,'$.continuation_recovery_from') END AS TEXT));",
+        CREATE INDEX IF NOT EXISTS call_session ON call_records(session_id);",
     )?;
+    connection.execute_batch(CREATE_RECOVERY_INDEX)?;
     if !rows(connection, "PRAGMA table_info(aggregate_bindings)", &[])?
         .iter()
         .any(|column| column["name"] == "source")
     {
         connection.execute_batch("ALTER TABLE aggregate_bindings ADD COLUMN source TEXT")?;
+    }
+    Ok(())
+}
+
+pub(super) fn compact_recovery_index(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+    let partial = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_index_list('call_records')
+         WHERE name='call_recovery_from' AND partial=1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !partial {
+        transaction.execute_batch("DROP INDEX IF EXISTS call_recovery_from;")?;
+        transaction.execute_batch(CREATE_RECOVERY_INDEX)?;
     }
     Ok(())
 }
@@ -156,6 +174,27 @@ fn allowlisted_facts(event: &Value) -> Value {
                     if text.len() <= 4096 && !text.chars().any(char::is_control) =>
                 {
                     value.clone()
+                }
+                Value::Null
+                    if matches!(
+                        field,
+                        "caller_id"
+                            | "caller_name"
+                            | "client_kind"
+                            | "client_model"
+                            | "parent_thread_id"
+                            | "peer_ip"
+                            | "provider_name"
+                            | "reported_effort"
+                            | "reported_service_tier"
+                            | "requested_effort"
+                            | "selected_name"
+                            | "session_kind"
+                            | "thread_id"
+                            | "turn_id"
+                    ) =>
+                {
+                    continue;
                 }
                 Value::Number(_) | Value::Bool(_) | Value::Null => value.clone(),
                 Value::Array(items)

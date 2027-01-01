@@ -186,23 +186,28 @@ impl MigrationCommand {
     fn execute(
         self,
         state: &ServerState,
-        session: &str,
-        now: f64,
+        session: &ManagementSession,
         request_id: Option<&str>,
     ) -> Result<HttpReply, EntryError> {
+        let now = system_now();
+        if !session.is_valid(state, now) {
+            return Err(EntryError::ManagementSession);
+        }
+        let identity = session.identity();
+        let session = identity.as_ref();
         let lan = matches!(
             self,
             Self::LanStart { .. } | Self::Lan(_) | Self::LanReceive { .. }
         );
         let result = match self {
-            Self::ConfirmExport => return issue_export_confirmation(state, now),
+            Self::ConfirmExport => return issue_export_confirmation(state, session, now),
             Self::Export {
                 confirmation,
                 password,
                 json_reply,
                 options,
             } => {
-                consume_export_confirmation(state, &confirmation, EXPORT, now)?;
+                consume_export_confirmation(state, session, &confirmation, EXPORT, now)?;
                 let reply = match migration::export(request_id, state, &password, &options) {
                     Ok(exported) if json_reply => HttpReply::new(
                         200,
@@ -247,7 +252,7 @@ impl MigrationCommand {
                 address,
                 options,
             } => {
-                consume_export_confirmation(state, &confirmation, LAN_START, now)?;
+                consume_export_confirmation(state, session, &confirmation, LAN_START, now)?;
                 lan::send(state, lan::SenderCommand::Start { address, options })
             }
             Self::Lan(command) => lan::send(state, command),
@@ -275,8 +280,7 @@ fn migration_error(error: MigrationError) -> HttpReply {
 }
 
 struct MigrationRequest {
-    session: String,
-    now: f64,
+    session: ManagementSession,
     command: MigrationCommand,
 }
 
@@ -290,9 +294,8 @@ impl FromRequest<Arc<ServerState>> for JsonBody<MigrationRequest> {
         let raw = raw_head(request.extensions()).map_err(EntryError::reply)?;
         let access =
             RequestAccess::require(raw.request(), state, None).map_err(EntryError::reply)?;
-        let now = system_now();
-        let ManagementSession(session) =
-            ManagementSession::require(raw.request(), state, now).map_err(EntryError::reply)?;
+        let session = ManagementSession::require(raw.request(), state, system_now())
+            .map_err(EntryError::reply)?;
         let route = *request
             .extensions()
             .get::<MigrationRoute>()
@@ -315,7 +318,6 @@ impl FromRequest<Arc<ServerState>> for JsonBody<MigrationRequest> {
             .map_err(EntryError::reply)?;
         Ok(Self(MigrationRequest {
             session,
-            now,
             command: route.parse(body),
         }))
     }
@@ -328,13 +330,9 @@ fn check_permission(state: &ServerState) -> Result<(), HttpReply> {
 async fn write(
     State(state): State<Arc<ServerState>>,
     Extension(connection): Extension<ConnectionContext>,
-    JsonBody(MigrationRequest {
-        session,
-        now,
-        command,
-    }): JsonBody<MigrationRequest>,
+    JsonBody(MigrationRequest { session, command }): JsonBody<MigrationRequest>,
 ) -> Result<HttpReply, EntryError> {
-    run_blocking(move || command.execute(&state, &session, now, connection.request_id()))
+    run_blocking(move || command.execute(&state, &session, connection.request_id()))
         .await
         .map_err(|_| EntryError::internal())?
 }

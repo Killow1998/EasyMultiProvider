@@ -78,11 +78,14 @@ impl Uninstall {
         let result = emp_storage::usage::ledger::UsageLedger::compact_offline(&path)
             .map_err(|error| format!("Could not compact the usage ledger: {error}"))?;
         if self.json {
-            println!("{result}");
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|error| error.to_string())?
+            );
         } else {
             println!(
                 "Usage ledger: {} → {} bytes; reclaimed {} bytes.",
-                result["before_bytes"], result["after_bytes"], result["reclaimed_bytes"]
+                result.before_bytes, result.after_bytes, result.reclaimed_bytes
             );
         }
         Ok(ExitCode::SUCCESS)

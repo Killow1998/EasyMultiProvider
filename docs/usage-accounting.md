@@ -446,14 +446,39 @@ The ledger survives restarts and does not expire with the diagnostic ring or
 15-day quota trend. It stores numeric counts, route identifiers and rates;
 no prompts, completions, credentials or conversation histories are stored.
 An accounting write failure is logged and shown in the usage view without
-failing the model request. The UI/API requires the existing management session.
+failing the model request. To read usage, use a local management session or
+an [EMP Key with management access](shared-management-api.md).
+
+New call records omit some optional fields that would otherwise contain
+only `null`, such as an unknown caller name or reasoning effort. Clients
+should treat these fields as optional. An explicitly unknown image charge
+or service tier keeps its original meaning. Older call records aren't
+rewritten. The index for matching continuation retries stores only records
+that reference a previous call. Existing indexes switch on the next ledger
+compaction.
 
 New ledgers store each event-to-session pair once using its composite key.
-For an existing ledger, quit that EMP instance and run `EMP compact-ledger`
-(with the same `--config` if applicable). This rebuilds the session mapping in
-a transaction, then uses SQLite VACUUM to reclaim free pages. Allow temporary
-disk space for the rebuild. The command reports actual bytes before and after;
-it does not expire usage, delivery receipts, or pending Team reports.
+When you choose **Quit** in EMP, it checks the ledger after requests and
+writes have finished. If it finds the old session layout, it rebuilds that
+mapping in a transaction and uses SQLite VACUUM to reclaim unused space, even
+if the ledger had no entirely free pages before the rebuild. If the rebuild
+commits but VACUUM does not finish, the next successful Quit retries it.
+Update handoffs, external termination and failed shutdowns don't start this
+maintenance.
+
+A ledger already using the new layout isn't routinely rebuilt. Automatic
+compaction requires at least a normal SQLite WAL checkpoint's worth of free
+pages (1,000 pages, roughly 4 MiB with 4 KiB pages). There also must be at
+least one free page for every four pages in use, to avoid rebuilding a large
+ledger for a relatively small saving. These are conditions for doing the
+work, not estimates of the final savings.
+
+**Settings → Storage** shows whether optimization is needed and how many
+bytes the last successful optimization actually freed from the main ledger,
+excluding transient journal files. Compaction requires temporary disk space.
+For manual maintenance, quit that instance first, then run
+`EMP compact-ledger` with the same `--config` if applicable. Neither path
+expires usage, delivery receipts or pending Team reports.
 
 Existing accounts, config and quota databases are not migrated. An older
 nonempty usage database is backed up as `usage.pre-v011.sqlite3` before adding

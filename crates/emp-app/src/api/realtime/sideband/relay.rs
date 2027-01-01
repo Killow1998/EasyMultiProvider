@@ -1,4 +1,4 @@
-use crate::app::ServerState;
+use crate::{app::ServerState, http::auth::SocketCredential};
 use emp_transport::{AsyncClientWebSocket, ClientWebSocketError, WebSocketEvent, split_websocket};
 use tokio::sync::mpsc;
 
@@ -23,6 +23,7 @@ pub(crate) async fn run(
     socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     prefix: &[u8],
     maximum: usize,
+    credential: Option<SocketCredential>,
 ) {
     let Ok((mut reader, writer)) = split_websocket(socket, prefix, maximum, None) else {
         upstream.close(1009, "websocket message too large").await;
@@ -69,6 +70,11 @@ pub(crate) async fn run(
                     };
                     match event {
                         Ok(WebSocketEvent::Text(text)) => {
+                            if let Some(reason) = credential.as_ref().and_then(|credential| credential.command_denial(state)) {
+                                let code = 1008;
+                                writer.close(code, reason).await;
+                                break (code, reason);
+                            }
                             command_id = command_id.wrapping_add(1);
                             state.backend.diagnostics.journal.event("info", "command_admitted", &serde_json::json!({"connection_id":connection_id, "command_id":command_id, "operation":"sideband_write"}));
                             permit.send(Command::Text(command_id, text));

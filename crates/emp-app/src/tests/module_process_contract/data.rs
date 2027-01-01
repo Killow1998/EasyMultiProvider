@@ -409,6 +409,8 @@ fn data_channel_preserves_body_and_header_bytes_across_the_trust_boundary() {
         timeout(budget(), async {
             let target = "/items/%61?q=%2B+&q=%26";
             for (headers, status) in [
+                (vec!["Authorization: Bearer emp_key_mixed"], 400),
+                (vec!["Authorization: Bearer emp_mgmt_mixed"], 400),
                 (vec!["Transfer-Encoding: chunked"], 400),
                 (vec!["Content-Length: 2", "Content-Length: 2"], 400),
                 (vec!["Content-Length: 5242881"], 413),

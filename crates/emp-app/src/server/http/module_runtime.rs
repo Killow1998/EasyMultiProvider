@@ -167,6 +167,7 @@ async fn dispatch(
             run_blocking(move || {
                 (!bearer_token(&value).is_some_and(|token| {
                     is_local_key(&state, token)
+                        || token.starts_with(crate::services::emp_keys::KEY_PREFIX)
                         || state.backend.modules.gateway_clients.holds(token)
                 }))
                 .then_some(value)

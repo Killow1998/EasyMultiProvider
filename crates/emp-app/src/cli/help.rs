@@ -1,7 +1,12 @@
 pub(super) fn text(command: Option<&str>) -> String {
     if let Some(operation) = command.and_then(super::management::Operation::named) {
+        let json = if operation == super::management::Operation::Session {
+            "--json"
+        } else {
+            "[--json]"
+        };
         return format!(
-            "usage: EMP {} [--config CONFIG] [--port PORT] [--json]\n\n{}\nQueries a running local EMP. Does not start a server or open the browser.\n",
+            "usage: EMP {} [--config CONFIG] [--port PORT] {json}\n\n{}\nQueries a running local EMP. Does not start a server or open the browser.\n",
             operation.command(),
             operation.description()
         );
@@ -18,6 +23,6 @@ pub(super) fn text(command: Option<&str>) -> String {
             } else { "Read Codex integration status without changing configuration or history." };
             format!("usage: EMP {name} [-h] [--state-dir STATE_DIR] [--json]\n\n{description}\n\noptions:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n                        EMP local state directory (default: CODEX_HOME/easy-\n                        multi-provider/integration; relative explicit values\n                        resolve from cwd)\n  --json                print the operation result as JSON\n")
         },
-        _ => "usage: EMP [-h] [--version] COMMAND ...\n\nEMP Runtime Control Plane commands\n\npositional arguments:\n  COMMAND\n    help skill       read the bundled agent guide offline (also GET /skill/SKILL.md)\n    serve     run the local EMP service without opening a browser\n    status    identify the running local EMP and its management API\n    providers list   list configured services\n    models list      list models and availability\n    accounts list    list subscription accounts\n    quota     show cached quota without refreshing\n    usage     show usage totals for the last 24 hours\n    modules list     list installed and available modules\n    doctor    read Codex integration status without starting a service\n    restore   restore native Codex fields without starting a service\n    compact-ledger  reclaim unused space in the local usage database\n    uninstall  preview or remove EMP-owned files from this device\n    migrate-history  migrate one closed legacy conversation for native resume\n\noptions:\n  -h, --help  show this help message and exit\n  --version   show program's version number and exit\n".to_owned(),
+        _ => "usage: EMP [-h] [--version] COMMAND ...\n\nEMP Runtime Control Plane commands\n\npositional arguments:\n  COMMAND\n    help skill       read the bundled agent guide offline (also GET /skill/SKILL.md)\n    serve     run the local EMP service without opening a browser\n    status    identify the running local EMP and its management API\n    session --json    obtain a secret session for a trusted local client\n    providers list   list configured services\n    models list      list models and availability\n    accounts list    list subscription accounts\n    quota     show cached quota without refreshing\n    usage     show usage totals for the last 24 hours\n    modules list     list installed and available modules\n    doctor    read Codex integration status without starting a service\n    restore   restore native Codex fields without starting a service\n    compact-ledger  reclaim unused space in the local usage database\n    uninstall  preview or remove EMP-owned files from this device\n    migrate-history  migrate one closed legacy conversation for native resume\n\noptions:\n  -h, --help  show this help message and exit\n  --version   show program's version number and exit\n".to_owned(),
     }
 }

@@ -93,6 +93,7 @@ impl TurnControl {
         let diagnostics = Arc::clone(&state.backend.diagnostics);
         let task_control = Arc::clone(&control);
         let state = Arc::clone(state);
+        let credential = websocket.credential.cloned();
         let (stop, mut stopped) = oneshot::channel::<()>();
         let mut worker = JoinSet::new();
         worker.spawn(async move {
@@ -119,6 +120,10 @@ impl TurnControl {
                 {
                     pending.push(request);
                     state.lifecycle.test_hooks.websocket_turn_queued();
+                    continue;
+                }
+                if credential.as_ref().and_then(|credential| credential.command_denial(&state)).is_some() {
+                    pending.push(request);
                     continue;
                 }
                 let value = value.unwrap();

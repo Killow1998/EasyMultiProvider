@@ -81,10 +81,6 @@ pub(crate) fn prepare_quit(
             .store(true, std::sync::atomic::Ordering::Release);
         receipt.fact("service_shutdown", "ready_after_response");
         receipt.check("desktop_effect_verified", None);
-        state
-            .backend
-            .management_events
-            .publish(crate::services::management_events::Change::Quit);
         Ok(())
     })
 }

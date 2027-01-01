@@ -520,6 +520,8 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 .routing-account[hidden]{display:none}
 @media(max-width:500px){.routing-mode,.routing-account{grid-template-columns:minmax(0,1fr);gap:8px}.routing-settings .setting-help{white-space:normal}}
 .setting-help{margin:5px 0 0;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.emp-keys .setting-help{white-space:normal}
+.emp-keys .setting-title{overflow-wrap:anywhere}
 .model-card button.visibility{padding:0 8px;height:32px;border:1px solid var(--border-strong);border-radius:8px;background:var(--panel)}
 @container accounts (max-width:840px){html[lang="en"] .account-card{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto}html[lang="en"] .account-card .entity-card-actions{grid-column:1;grid-row:2}html[lang="en"] .account-card .entity-card-quota{grid-row:3}}
 @media(max-width:560px){.account-info-grid{grid-template-columns:minmax(0,1fr)}.account-summary .account-segment{padding:0 6px;gap:4px}.account-summary .account-name{max-width:140px}}

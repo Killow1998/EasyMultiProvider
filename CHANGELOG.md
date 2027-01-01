@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## 0.18.2 (2027-01-01)
+
+### 中文
+
+**本机应用与密钥**
+
+- **不用打开网页。** 可信本机应用可管理服务、调用模型，接入方式见内置 Skill。
+- **「EMP Key」取代「应用授权」。** 在「设置 → 通用」创建，默认仅调用模型。管理权限可更改设置，允许迁移时还能导出登录凭据和 API 密钥。旧授权保留原有权限。
+- **撤销后，已有连接也不能再发起请求。** 不同客户端的导出确认码互不覆盖。
+
+**本机存储与年度回顾**
+
+- **账本更省空间。** 保留已有明细，正常退出时按需整理。首次可能较慢，回收量见「本机存储」。
+- **1 月 1–10 日，在「统计」乘坐年度列车。** 可打印总览、保存车票。只读取本机用量，不读对话正文。
+- **旧版无法检查更新？** 等任务完成，正常退出 EMP 后手动安装新版 Core，无需删除配置。
+
+### English
+
+**Local apps and keys**
+
+- **No browser needed.** Trusted local apps can manage services and call models. See the built-in Skill.
+- **EMP Keys replace app authorizations.** Keys in Settings → General allow model calls by default. Management access lets apps change settings and, if migration is allowed, export logins and API keys. Existing grants keep their permissions.
+- **Revoking a key blocks new requests on open connections.** Export confirmations no longer conflict across clients.
+
+**Local storage and annual recap**
+
+- **Smaller usage records.** EMP preserves details and optimizes storage on normal quit as needed. The first pass may take longer. See Storage for space freed.
+- **January 1–10: open Statistics for your annual recap.** Print the overview or save your ticket. The recap uses local usage data, not chat content.
+- **Can't check for updates on an older version?** Finish active tasks, quit EMP and install Core manually without deleting your settings.
+
 ## 0.18.1 (2026-12-31)
 
 ### 中文

@@ -102,6 +102,112 @@ fn responses_upgrade_advertises_current_catalog_etag() {
 }
 
 #[test]
+fn model_key_revocation_blocks_new_turns_on_an_already_open_websocket() {
+    use crate::services::emp_keys::Permission;
+
+    Fixture::new().run_wire(async |fixture, address| {
+        let keys = &fixture.server.state.backend.emp_keys;
+        let issued = serde_json::to_value(keys.issue(None, Permission::Model).unwrap()).unwrap();
+        let token = issued["api_key"].as_str().unwrap();
+        let authorization = format!("Authorization: Bearer {token}");
+        let wire = upgrade(fixture.port(), "/v1/responses", &authorization, &[], b"");
+        let mut client = RawClient::request(address, &wire).await;
+        assert_upgrade(&client);
+        keys.revoke(issued["key"]["id"].as_str().unwrap().parse().unwrap())
+            .unwrap();
+        client
+            .io
+            .write_all(&websocket_frame(0x81, MASK, b"{}"))
+            .await
+            .unwrap();
+        let turn_deadline = Deadline::after(wire_timeout());
+        let (kind, payload) = read_websocket_frame(&mut client.io, false, &turn_deadline).await;
+        assert_eq!(kind, 0x88);
+        assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1008);
+        assert_wire(address, &wire, false, 401).await;
+    });
+}
+
+#[test]
+fn responses_session_rotation_does_not_interrupt_an_admitted_turn_or_fall_back_to_bearer() {
+    assert_invalidated_credentials_cannot_interrupt_an_admitted_turn(false);
+}
+
+#[test]
+fn responses_revoked_key_cannot_interrupt_an_admitted_turn() {
+    assert_invalidated_credentials_cannot_interrupt_an_admitted_turn(true);
+}
+
+fn assert_invalidated_credentials_cannot_interrupt_an_admitted_turn(use_key: bool) {
+    use crate::services::emp_keys::Permission;
+
+    let listener = TcpListener::bind(LOOPBACK).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    native_fixture(listener.local_addr().unwrap()).run_wire(async |fixture, address| {
+        let listener = AsyncListener::from_std(listener).unwrap();
+        let state = &fixture.server.state;
+        let keys = &state.backend.emp_keys;
+        let issued = use_key.then(|| serde_json::to_value(keys.issue(None, Permission::Model).unwrap()).unwrap());
+        let mut headers = vec!["originator: codex_cli_rs"];
+        let authorization = if let Some(issued) = &issued {
+            format!("Authorization: Bearer {}", issued["api_key"].as_str().unwrap())
+        } else {
+            headers.push("Authorization: Bearer native-secret");
+            fixture.session()
+        };
+        let wire = upgrade(fixture.port(), "/v1/responses", &authorization, &headers, b"");
+        if !use_key {
+            let expires_at = state.sessions.session.lock().unwrap().expires_at();
+            let source = super::super::proxy::request_source(
+                parse_request(str::from_utf8(&wire).unwrap()).unwrap(), state, system_now(), None, None,
+            );
+            let credential = source.socket_credential.unwrap();
+            assert_eq!(credential.denial(state, expires_at - 1.0), None);
+            assert_eq!(credential.denial(state, expires_at), Some("local session is no longer valid"));
+        }
+        let mut client = RawClient::request(address, &wire).await;
+        assert_upgrade(&client);
+        let create = br#"{"type":"response.create","model":"gpt-fixture","input":[{"role":"user","content":"example"}]}"#;
+        client.io.write_all(&websocket_frame(0x81, MASK, create)).await.unwrap();
+        let (mut upstream, _) = accept_upstream(&listener, "").await;
+        let deadline = Deadline::after(wire_timeout());
+        let (kind, payload) = read_websocket_frame(&mut upstream, true, &deadline).await;
+        assert_eq!(kind, 0x81);
+        assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap()["type"], "response.create");
+        let created = br#"{"type":"response.created","response":{"id":"resp_fixture","status":"in_progress"}}"#;
+        upstream.write_all(&websocket_frame(0x81, None, created)).await.unwrap();
+        assert_eq!(receive_event(&mut client, "response.created").await["response"]["id"], "resp_fixture");
+
+        let reason = if let Some(issued) = issued {
+            keys.revoke(issued["key"]["id"].as_str().unwrap().parse().unwrap()).unwrap();
+            "caller key was revoked"
+        } else {
+            state.sessions.rotate(system_now()).unwrap();
+            "local session is no longer valid"
+        };
+        let interrupt = br#"{"type":"response.interrupt","response_id":"resp_fixture","mode":"discard_partial_items"}"#;
+        client.io.write_all(&websocket_frame(0x81, MASK, interrupt)).await.unwrap();
+        client.io.write_all(&websocket_frame(0x89, MASK, b"ready")).await.unwrap();
+        assert_eq!(read_websocket_frame(&mut client.io, false, &deadline).await, (0x8a, b"ready".to_vec()));
+
+        let done = br#"{"type":"response.completed","response":{"id":"resp_fixture","model":"gpt-fixture","status":"completed","output":[]}}"#;
+        upstream.write_all(&websocket_frame(0x81, None, done)).await.unwrap();
+        assert_eq!(receive_event(&mut client, "response.completed").await["response"]["id"], "resp_fixture");
+        let (kind, payload) = read_websocket_frame(&mut upstream, true, &deadline).await;
+        assert_eq!(kind, 0x88, "inactive credential sent an upstream command: {}", String::from_utf8_lossy(&payload));
+        let (kind, payload) = read_websocket_frame(&mut client.io, false, &deadline).await;
+        assert_eq!(kind, 0x88);
+        assert_eq!(payload, close_payload(1008, reason));
+        if use_key {
+            assert_wire(address, &wire, false, 401).await;
+        } else {
+            let native = RawClient::request(address, &wire).await;
+            assert_upgrade(&native);
+        }
+    });
+}
+
+#[test]
 fn slow_model_journal_leaves_other_connections_responsive_and_cancellable() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -899,6 +1005,98 @@ fn sideband_upgrade_preserves_raw_relay_and_tcp_half_close() {
                 );
             };
             tokio::join!(peer, client);
+        }
+    });
+}
+
+#[test]
+fn sideband_revoked_keys_and_rotated_sessions_block_new_commands_only() {
+    use crate::services::emp_keys::Permission;
+
+    let listener = TcpListener::bind(LOOPBACK).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    native_fixture(listener.local_addr().unwrap()).run_wire(async |fixture, address| {
+        let listener = AsyncListener::from_std(listener).unwrap();
+        let state = &fixture.server.state;
+        state
+            .test_sideband_address
+            .set(listener.local_addr().unwrap())
+            .unwrap();
+        let keys = &state.backend.emp_keys;
+        for permission in [
+            Some(Permission::Model),
+            Some(Permission::ManagementAndModel),
+            None,
+        ] {
+            let issued = permission.map(|permission| {
+                serde_json::to_value(keys.issue(None, permission).unwrap()).unwrap()
+            });
+            let authorization = issued.as_ref().map_or_else(
+                || fixture.session(),
+                |issued| {
+                    format!(
+                        "Authorization: Bearer {}",
+                        issued["api_key"].as_str().unwrap()
+                    )
+                },
+            );
+            let wire = upgrade(
+                fixture.port(),
+                "/v1/live/rtc_key_lifecycle",
+                &authorization,
+                &[],
+                b"",
+            );
+            let (mut client, (mut upstream, headers)) = tokio::join!(
+                RawClient::request(address, &wire),
+                accept_upstream(&listener, "")
+            );
+            assert_upgrade(&client);
+            assert_eq!(
+                parse_request(&headers).unwrap().header("Authorization"),
+                Some("Bearer native-secret")
+            );
+
+            let command = br#"{"type":"response.create"}"#;
+            client
+                .io
+                .write_all(&websocket_frame(0x81, MASK, command))
+                .await
+                .unwrap();
+            let deadline = Deadline::after(wire_timeout());
+            assert_eq!(
+                read_websocket_frame(&mut upstream, true, &deadline).await,
+                (0x81, command.to_vec())
+            );
+            if let Some(issued) = issued {
+                keys.revoke(issued["key"]["id"].as_str().unwrap().parse().unwrap())
+                    .unwrap();
+            } else {
+                state.sessions.rotate(system_now()).unwrap();
+            }
+
+            let event = br#"{"type":"response.done"}"#;
+            upstream
+                .write_all(&websocket_frame(0x81, None, event))
+                .await
+                .unwrap();
+            assert_eq!(
+                read_websocket_frame(&mut client.io, false, &deadline).await,
+                (0x81, event.to_vec())
+            );
+
+            client
+                .io
+                .write_all(&websocket_frame(0x81, MASK, command))
+                .await
+                .unwrap();
+            let (kind, payload) = read_websocket_frame(&mut upstream, true, &deadline).await;
+            assert_eq!(kind, 0x88, "post-revocation command reached upstream");
+            assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1008);
+            let (kind, payload) = read_websocket_frame(&mut client.io, false, &deadline).await;
+            assert_eq!(kind, 0x88);
+            assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1008);
+            assert_wire(address, &wire, false, 401).await;
         }
     });
 }

@@ -9,7 +9,6 @@ use emp_codex::configuration::{
 use emp_state::filesystem::read_file_limited;
 use emp_storage::diagnostics::ServiceOwner;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -469,18 +468,13 @@ impl Context {
     fn files(&self, integration_owned: bool) -> io::Result<Vec<(PathBuf, u64)>> {
         let root = self.config.parent().ok_or(ErrorKind::InvalidInput)?;
         let mut scan = Scan::default();
-        let grant_hash = Sha256::digest(
-            self.config
-                .file_name()
-                .ok_or(ErrorKind::InvalidInput)?
-                .as_encoded_bytes(),
-        );
-        let grants = format!("state/management-grants/{grant_hash:x}.json");
+        let keys = crate::services::emp_keys::state_paths(&self.config)
+            .map(|path| format!("state/{path}"));
         let mut files = Vec::new();
         let mut record = |path: &Path, metadata: &fs::Metadata| {
             if path == self.config
                 || strip(path, root)
-                    .is_some_and(|relative| known_state_file(&relative, path, &grants))
+                    .is_some_and(|relative| known_state_file(&relative, path, &keys))
             {
                 files.push((path.to_owned(), metadata.len()));
             }
@@ -503,7 +497,7 @@ impl Context {
         for file in STATE_FILES
             .iter()
             .copied()
-            .chain(std::iter::once(grants.as_str()))
+            .chain(keys.iter().map(String::as_str))
         {
             let path = root.join(file);
             if safe_path(&path).is_ok() {
@@ -586,8 +580,8 @@ fn sqlite_family(path: &str, database: &str) -> bool {
         .is_some_and(|suffix| matches!(suffix, "" | "-wal" | "-shm" | "-journal"))
 }
 
-fn known_state_file(relative: &str, path: &Path, grants: &str) -> bool {
-    if relative == grants || cleanup_category(relative, path, false).is_some() {
+fn known_state_file(relative: &str, path: &Path, keys: &[String]) -> bool {
+    if keys.iter().any(|key| relative == key) || cleanup_category(relative, path, false).is_some() {
         return true;
     }
     if DATABASES

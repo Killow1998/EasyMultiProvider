@@ -146,19 +146,21 @@ Core 发布只交付 Core 安装包和宿主兼容声明。官方模组按 `emp-
 
 ## 模组契约（阶段 5 基线）
 
-- 通用管理入口为 `GET/POST /api/modules`，要求同源管理会话。启用、停用和换版的选择写入 `state/modules/modules.json`，同目录存放按 SHA-256 命名的制品。已启用制品在启动时校验并握手，普通启动失败时尝试上个版本。更新先验证候选再切换，卸载前须停用，卸载移除注册项及闲置制品。参见 [HTTP 管理入口](../crates/emp-app/src/server/http/modules.rs#L78)、[鉴权](../crates/emp-app/src/server/http/management.rs#L139)、[启动](../crates/emp-app/src/services/modules.rs#L124)、[生命周期操作](../crates/emp-app/src/services/modules.rs#L357)及[制品存储](../crates/emp-app/src/services/modules/packages.rs#L99)。
+下文的同源管理接口接受本机管理会话或[具有管理权限的 EMP Key](shared-management-api.md)。仅模型调用的 EMP Key 和网关设备密钥不能管理模组。
+
+- 通用管理入口为 `GET/POST /api/modules`，遵循同源管理接口的鉴权规则。启用、停用和换版的选择写入 `state/modules/modules.json`，同目录存放按 SHA-256 命名的制品。已启用制品在启动时校验并握手，普通启动失败时尝试上个版本。更新先验证候选再切换，卸载前须停用，卸载移除注册项及闲置制品。参见 [HTTP 管理入口](../crates/emp-app/src/server/http/modules.rs#L78)、[鉴权](../crates/emp-app/src/server/http/management.rs#L139)、[启动](../crates/emp-app/src/services/modules.rs#L124)、[生命周期操作](../crates/emp-app/src/services/modules.rs#L357)及[制品存储](../crates/emp-app/src/services/modules/packages.rs#L99)。
 - 面板脚本 `GET /assets/module-<id>.js` 要求同源且模组已运行，可用 `revision` 指定当前制品。参见 [面板路由](../crates/emp-app/src/server/http/modules.rs#L26)和[制品匹配](../crates/emp-app/src/services/modules.rs#L278)。
 - 旧版升级时，Decision、Gateway 和 Aggregate 逐个判断。旧注册表已启用该模组，或者存在对应设置，满足任一条件就标记为启用。只有旧协议制品的启用条目以 `module_migration_pending` 暂停，联网后自动下载当前版本，旧制品保留在磁盘上但不会启动。未命中条件的已停用条目原样保留。参见 [过渡规则](../crates/emp-app/src/services/modules/packages.rs)和[迁移](../crates/emp-app/src/services/modules.rs)。
 
 ### Decision API
 
-- `POST /v1/decisions` 和 `POST /v1/systemone` 走 Core 代理鉴权，可用本机密钥。`POST /api/decisions/models` 和 `GET /api/decisions/connection` 要求同源管理会话。参见 [推理路由](../crates/emp-app/src/server/http/inference.rs#L60)、[代理鉴权](../crates/emp-app/src/server/http/proxy.rs#L125)、[模型发现](../crates/emp-app/src/server/http/catalog.rs#L55)和[连接信息](../crates/emp-app/src/server/http/gateway.rs#L23)。
+- `POST /v1/decisions` 和 `POST /v1/systemone` 走 Core 代理鉴权，可用本机密钥。`POST /api/decisions/models` 和 `GET /api/decisions/connection` 遵循同源管理接口的鉴权规则。参见 [推理路由](../crates/emp-app/src/server/http/inference.rs#L60)、[代理鉴权](../crates/emp-app/src/server/http/proxy.rs#L125)、[模型发现](../crates/emp-app/src/server/http/catalog.rs#L55)和[连接信息](../crates/emp-app/src/server/http/gateway.rs#L23)。
 - Core 读取 `decision_provider`、`providers[].decision_api` 的 `protocol` 和 `model`，从 Core 凭据库取 provider 密钥。配置和用量共用 Core 文件。参见 [配置规范化](../crates/emp-config/src/config.rs#L674)、[服务字段](../crates/emp-config/src/config/model_provider/provider.rs#L204)和[上游调用](../crates/emp-app/src/modules/decision.rs)。
 - 旧版升级时，`decision_provider` 非空或任一 provider 含 `decision_api` 字段即视为已有设置。停用关闭新请求入口，已发往上游的请求可完成。更新替换模组制品，卸载保留 Core 配置与用量。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[上游调用](../crates/emp-app/src/modules/decision.rs)。
 
 ### 多设备网关
 
-- `GET /api/gateway`、`GET/POST/DELETE /api/gateway/clients` 和 `GET /api/gateway/usage` 要求同源管理会话。代理入口接受有效的设备 Bearer 密钥，调用归到相应设备。参见 [管理路由](../crates/emp-app/src/server/http/gateway.rs#L21)和[代理身份](../crates/emp-app/src/server/http/proxy.rs#L125)。
+- `GET /api/gateway`、`GET/POST/DELETE /api/gateway/clients` 和 `GET /api/gateway/usage` 遵循同源管理接口的鉴权规则。代理入口接受有效的设备 Bearer 密钥，调用归到相应设备。参见 [管理路由](../crates/emp-app/src/server/http/gateway.rs#L21)和[代理身份](../crates/emp-app/src/server/http/proxy.rs#L125)。
 - Core 从 `state/gateway-clients.json` 读取设备 ID、名称和密钥摘要，兼容旧明文列表，写入时使用凭据库加密。共用的本机密钥另存在 `state/gateway-key`。参见 [设备读写](../crates/emp-app/src/modules/gateway.rs#L143)和[本机密钥](../crates/emp-app/src/app.rs#L217)。
 - 旧版升级时，设备列表非空或设备文件无法读取均视为已有设置。停用关闭设备管理与设备密钥鉴权。更新保留设备身份，卸载保留设备文件和本机密钥。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[生命周期操作](../crates/emp-app/src/services/modules.rs#L354)。
 
@@ -170,7 +172,7 @@ Core 发布只交付 Core 安装包和宿主兼容声明。官方模组按 `emp-
 
 ### 团队空间
 
-- 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 要求同源管理会话。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/empt-server/src/server/mod.rs#L279)。
+- 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 遵循同源管理接口的鉴权规则。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/empt-server/src/server/mod.rs#L279)。
 - Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/team.rs#L100)、[共享配置提交](../crates/emp-app/src/modules/team.rs#L235)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/empt-server/src/server/mod.rs#L237)。
 - 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[宿主调度](../crates/emp-app/src/modules/team_client.rs)。
 - Team 卸载钩子调用 `purge_local`，清除本机团队登录、共享配置和 Team 持有的同步凭据，保留设备 ID、个人凭据和账本。**退役或切换 Team 实例时不得走 Uninstall**。参见 [卸载钩子](../crates/emp-app/src/server/http/modules.rs#L162)和[本机清理](../crates/emp-app/src/modules/team.rs#L258)。

@@ -1,8 +1,8 @@
 # Background updates
 
 The management page checks the official repository's latest stable release.
-Checking or installing requires the authenticated local management session. The
-browser never downloads or executes release code itself.
+Checking or installing requires a local management session or an EMP Key with
+management access. The browser never downloads or executes release code itself.
 
 Release metadata and its ETag are cached in `state/update-release.json` beside
 the configuration. Opening the dialog shows the last good notes immediately,

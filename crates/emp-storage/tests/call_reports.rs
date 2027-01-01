@@ -171,6 +171,33 @@ fn upgrading_call_receipts_indexes_recovery_without_changing_reports() {
 }
 
 #[test]
+fn call_receipts_omit_optional_nulls_without_erasing_meaningful_nulls_or_details() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let path = root.path().join("usage.sqlite3");
+    let ledger = UsageLedger::new(
+        path.clone(),
+        Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.0)),
+    );
+    let event = json!({
+        "request_id": "image", "route": "image_generation", "provider_id": "fixture",
+        "reported_effort": null, "caller_name": null, "parent_thread_id": null,
+        "requested_service_tier": null, "image_credit_cost_nanos": null,
+        "retries": [], "attempt_routes": [{"protocol": "openai_images"}], "success": true
+    });
+    ledger.record_call(&event, 10.0, 11.0).unwrap();
+    let report = ledger.query_calls(&filter()).unwrap();
+    let call = &report["records"][0];
+    for field in ["reported_effort", "caller_name", "parent_thread_id"] {
+        assert!(call.get(field).is_none(), "{field}");
+    }
+    assert_eq!(call.get("requested_service_tier"), Some(&Value::Null));
+    assert_eq!(call.get("image_credit_cost_nanos"), Some(&Value::Null));
+    assert_eq!(call["retries"], event["retries"]);
+    assert_eq!(call["attempt_routes"], event["attempt_routes"]);
+    assert_eq!(ledger.image_credit_cost("fixture", 0).unwrap(), (0, 1));
+}
+
+#[test]
 fn upgrading_call_receipts_keeps_malformed_facts_reportable_as_an_error() {
     let root = emp_test_support::fixture_dir().unwrap();
     let path = root.path().join("usage.sqlite3");
@@ -1045,43 +1072,105 @@ fn unsafe_ledger_companions_do_not_replace_or_change_their_targets() {
 }
 
 #[test]
-fn offline_compaction_preserves_history_outbox_order_and_cache_invalidation() {
+fn automatic_legacy_compaction_preserves_bills_receipts_and_team_queue() {
+    use emp_storage::usage::ledger::{SessionBillPage, UsageSeriesFilter};
+
     let root = emp_test_support::fixture_dir().unwrap();
     let path = root.path().join("usage.sqlite3");
     let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.));
+    prices.replace(
+        json!({"model":{"input_cost_per_token":"0.000001","output_cost_per_token":"0.000002"}}),
+        1.,
+    );
     let ledger = UsageLedger::new(path.clone(), Arc::clone(&prices));
     ledger
-        .record_call(
-            &json!({"request_id":"example","route":"responses","success":true,
-        "model_id":"demo/model","input_tokens":120,"output_tokens":50,"status":200}),
+        .record_completion(
+            &json!({"request_id":"example","route":"responses","success":true,"observation_id":"event",
+                "usage_category":"external","usage_owner":"fixture","upstream_model":"model",
+                "model_id":"demo/model","session_id":"one","input_tokens":120,"output_tokens":50,"status":200}),
+            15.,
             12.,
             15.,
         )
         .unwrap();
-    let history = ledger.query_calls(&filter()).unwrap();
+    ledger
+        .record_call_delivery(
+            "example",
+            "responses",
+            &json!({"downstream_terminal":"completed"}),
+        )
+        .unwrap();
     drop(ledger);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("DROP TABLE usage_sessions;
         CREATE TABLE usage_sessions(event_id TEXT NOT NULL, session_id TEXT NOT NULL,PRIMARY KEY(event_id,session_id));
         CREATE INDEX usage_session ON usage_sessions(session_id,event_id);
-        INSERT INTO usage_sessions VALUES ('event','one'),('event','two');
+        INSERT INTO usage_sessions VALUES ('event','one');
+        WITH RECURSIVE history(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM history WHERE n<1000)
+        INSERT INTO usage_sessions SELECT printf('fixture-%064d',n),'shared-session' FROM history;
         INSERT INTO team_outbox VALUES ('scope','z','{}'),('scope','a','{}');
-        INSERT INTO usage_events(id,observed_at,category,owner,model,service_tier,operation,rates)
-             VALUES('event',15,'api','x','model','','responses','{}');").unwrap();
+        VACUUM;").unwrap();
+    let free: u32 = db
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .unwrap();
+    assert_eq!(free, 0);
     drop(db);
-    for _ in 0..2 {
-        UsageLedger::compact_offline(&path).unwrap();
-    }
+
+    let ledger = UsageLedger::new(path.clone(), prices);
+    let history = ledger.query_calls(&filter()).unwrap();
+    let bills = |ledger: &UsageLedger| {
+        ledger
+            .query_sessions(
+                &UsageSeriesFilter {
+                    start: 0.,
+                    end: 1000.,
+                    category: "all".into(),
+                    owner: None,
+                    provider: None,
+                    model: None,
+                    session: None,
+                    state: None,
+                },
+                &SessionBillPage {
+                    limit: 10,
+                    offset: 0,
+                    sort: "recent".into(),
+                    matching_sessions: None,
+                },
+                None,
+                1000.,
+                None,
+            )
+            .unwrap()
+    };
+    let before = bills(&ledger);
+    assert_eq!(before["records"][0]["session_id"], "one");
+    assert_eq!(before["records"][0]["cost_nanos"], 220_000);
+    let result = ledger.maintain_after_shutdown().unwrap().unwrap();
+    assert!(result.reclaimed_bytes > 0);
+    assert_eq!(result.after_bytes, std::fs::metadata(&path).unwrap().len());
+    let status = || serde_json::to_value(UsageLedger::maintenance_status(&path).unwrap()).unwrap();
+    let expected = json!({"state":"current","last_reclaimed_bytes":result.reclaimed_bytes});
+    assert_eq!(status(), expected);
+    assert!(ledger.maintain_after_shutdown().unwrap().is_none());
+    assert_eq!(status(), expected);
+    assert_eq!(ledger.query_calls(&filter()).unwrap(), history);
+    assert_eq!(bills(&ledger), before);
+    drop(ledger);
+
     let db = rusqlite::Connection::open(&path).unwrap();
     let query = |s| db.query_row(s, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(
-        query(
-            "SELECT COUNT(*) FROM usage_sessions WHERE event_id='event' AND session_id IN ('one','two')"
-        ),
-        2
+        query("SELECT wr FROM pragma_table_list('usage_sessions') WHERE schema='main'"),
+        1
     );
+    assert_eq!(
+        query("SELECT COUNT(*) FROM pragma_index_list('usage_sessions') WHERE origin='c'"),
+        0
+    );
+    assert_eq!(query("SELECT COUNT(*) FROM usage_sessions"), 1001);
     let version = query("SELECT revision FROM report_hours WHERE hour=0");
-    db.execute("INSERT INTO usage_sessions VALUES('event','three')", [])
+    db.execute("INSERT INTO usage_sessions VALUES('event','two')", [])
         .unwrap();
     assert!(query("SELECT revision FROM report_hours WHERE hour=0") > version);
     let order: String = db
@@ -1096,12 +1185,5 @@ fn offline_compaction_preserves_history_outbox_order_and_cache_invalidation() {
         db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
             .unwrap(),
         "wal"
-    );
-    drop(db);
-    assert_eq!(
-        UsageLedger::new(path, prices)
-            .query_calls(&filter())
-            .unwrap(),
-        history
     );
 }

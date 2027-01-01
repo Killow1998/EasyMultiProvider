@@ -7,12 +7,12 @@ pub(crate) struct Caller {
     pub(crate) id: String,
     pub(crate) name: String,
     #[serde(skip)]
-    pub(crate) used_device_key: bool,
+    pub(crate) uses_caller_key: bool,
 }
 
 impl Caller {
     pub(crate) fn forwards_authorization(&self) -> bool {
-        !self.used_device_key
+        !self.uses_caller_key
     }
 }
 

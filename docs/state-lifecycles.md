@@ -43,6 +43,8 @@ and keeps signal receivers registered throughout shutdown.
 
 Linux、macOS 和 Windows 都先关闭并等待退出回调，再等待 `shutdown_complete` 的最终写入尝试和日志文件关闭，之后释放服务锁。写入失败时，丢失记录数仍汇总到标准错误。排障时应结合这份汇总判断，缺少 `shutdown_complete` 本身无法说明退出流程是否走完。恢复入口在服务仍持锁时立即返回 `ServiceOwned`。恢复进程持锁运行，直至重置搬移和响应收尾完成。
 
+托盘确认退出或 WebUI 退出回执成功写入后，只有排空和应用收尾成功、且不是外部退出或更新交接时，才在上述最终日志之前检查并按需[整理账本](usage-accounting.md)。整理仍持有服务锁；整理失败单独记录，不改变退出结果。
+
 准入为每个请求创建一个 `BusinessToken`。令牌只能移动，由当前处理者独占，处理取消时由析构释放。连接任务把令牌交给请求处理器，之后持有 `ConnectionSlot` 统计容量。中间的阻塞步骤接过令牌，返回时把它交回处理器。最终输出由工作线程生成时，线程接过令牌并负责交接。容量槽继续保留到连接收尾。
 
 | 占用者 | 占用区间 |
@@ -121,7 +123,7 @@ image-MCP override and otherwise version 3 for older EMP readers.
 
 | ID | Owner | Phases / transition triggers | Representation and boundary |
 |---|---|---|---|
-| I01 | [Web session](../crates/emp-storage/src/web_session.rs), [gateway key](../crates/emp-storage/src/gateway_key.rs) | Bootstrap claim → management session; gateway credential → request authorization | I. Management authorization, gateway access and upstream login are distinct identities. |
+| I01 | [Web session](../crates/emp-storage/src/web_session.rs), [EMP Keys](../crates/emp-app/src/services/emp_keys.rs), [gateway key](../crates/emp-storage/src/gateway_key.rs) | Local session or EMP Key → request authorization | I. Management access is explicit. Gateway and Codex local keys never grant it. Upstream sign-in is separate. |
 | I02 | [Login credentials](../crates/emp-app/src/services/native_login/credentials.rs), [login service](../crates/emp-app/src/services/native_login.rs) | Subscription / user API key / EMP Local Key → explicit replacement → configuration update → runtime restart required | M. Keep/remove Other is an explicit action; changing login must not erase usage identity. |
 | I03 | [Login session](../crates/emp-app/src/services/native_login.rs) | Idle → Pending → Completed / Failed / Cancelled; start again → Pending | E after this audit. Native and Other each own a session. Repeated status reads do not start login. |
 | I04 | [Official login helper](../crates/emp-codex/src/quota/process/subscription_login.rs) | Start child → publish browser/device challenge → collect result → cancel/drop child | M. Helper completion precedes credential installation; the service owns installation. |
@@ -133,10 +135,13 @@ image-MCP override and otherwise version 3 for older EMP readers.
 | I10 | [Image routing](../crates/emp-app/src/services/native/images/routing.rs), [affinity](../crates/emp-app/src/services/native/images/routing/affinity.rs) | Select image account → bind turn → reuse / reject unavailable destination | I. The account supplying image quota is not necessarily the Runtime's login account. |
 
 Session rotation persists the replacement before discarding the current
-in-memory session, retaining existing logins if persistence fails. Gateway
-credentials authorize forwarded API clients, while browser management requires
-its origin-scoped session; credential export consumes a confirmation issued
-by a separate request.
+in-memory session, retaining existing logins if persistence fails. A trusted same-user client can reuse the current session via the CLI. The
+instance proof contains no session credential. Explicit EMP Keys default to
+model calls; management access is optional. The Core keeps old management
+tokens separate and honors their original scopes. Revoking a Key or rotating
+or expiring a local session stops new calls and commands on that identity's
+open WebSockets. Work already admitted can finish. Credential exports use
+one-time confirmations; each management identity has its own pending code.
 Tray Reopen issues a fresh single-use link without persisting another
 credential or making the initial ten-minute startup link reusable.
 
