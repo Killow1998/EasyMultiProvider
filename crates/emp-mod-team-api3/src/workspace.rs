@@ -1,7 +1,7 @@
 use crate::rules::{Denied, Imported, Profile, Session, administrator};
 use crate::{notices::Notices, protocol};
 use emp_modules::{
-    peer::{CancellationToken, ErrorCode, PeerHandle, ResponseError},
+    peer::{CallError, CancellationToken, ErrorCode, PeerHandle, ResponseError},
     team_host::{
         AckUsage, BEGIN_OPERATION, BudgetKind, BudgetStatuses, COMPLETE_OPERATION,
         CREDENTIALS_APPLY, CallbackScope, ClearSession, DISPLAY_NOTICE, END_OPERATION, Endpoint,
@@ -164,6 +164,7 @@ pub(super) fn host<T: DeserializeOwned>(
     method: &str,
     params: impl Serialize,
 ) -> Result<T, ResponseError> {
+    let started = Instant::now();
     let params = json!(params);
     let params = match &peer.lease {
         Some(lease) => json!(LeasedCall {
@@ -190,9 +191,23 @@ pub(super) fn host<T: DeserializeOwned>(
     } else {
         peer.peer.call(method, params, HOST_READ_TIMEOUT)
     }
-    .map_err(|error| match error {
-        emp_modules::peer::CallError::Remote(error) => error,
-        _ => crate::error(ErrorCode::InternalError, error),
+    .map_err(|error| {
+        if matches!(method, USAGE_TAIL | USAGE_PENDING | USAGE_ACK) {
+            let (reason, status) = match &error {
+                CallError::TimedOut => ("host_ipc_timeout", None),
+                CallError::Cancelled => ("host_ipc_cancelled", None),
+                CallError::RequestNotSent | CallError::Disconnected => {
+                    ("host_ipc_disconnected", None)
+                }
+                CallError::InvalidFrame => ("host_ipc_invalid_frame", None),
+                CallError::Remote(error) => ("host_rejected", u16::try_from(error.code).ok()),
+            };
+            budget_stage_failed(method, started, reason, status);
+        }
+        match error {
+            CallError::Remote(error) => error,
+            _ => crate::error(ErrorCode::InternalError, error),
+        }
     })?;
     crate::decode(reply)
 }
@@ -488,10 +503,26 @@ impl Client {
         body: Option<Value>,
         cancel: &CancellationToken,
     ) -> Result<T, Failure> {
+        let started = Instant::now();
         let origin =
             protocol::workspace_origin(&session.base).map_err(|code| failure(400, code))?;
         let endpoint = protocol::endpoint(origin, operation);
         self.send_authenticated(peer, session, &endpoint, body, cancel)
+            .inspect_err(|(status, code)| {
+                let stage = match operation {
+                    Operation::BudgetStatus => "workspace_budget_http",
+                    Operation::Report => "workspace_report_http",
+                    _ => return,
+                };
+                let cause = match code.as_str() {
+                    "workspace_timeout" => "workspace_timeout",
+                    "workspace_connection_failed" => "workspace_connection_failed",
+                    "invalid_workspace_reply" => "invalid_workspace_reply",
+                    "workspace_authentication_required" => "workspace_authentication_required",
+                    _ => "workspace_request_failed",
+                };
+                budget_stage_failed(stage, started, cause, Some(*status));
+            })
     }
 
     pub(super) fn send_authenticated<T: DeserializeOwned>(
@@ -551,6 +582,14 @@ impl Client {
             IO_TIMEOUT
         };
         let limit = management_result_limit(backup);
+        let report_stage = if endpoint.url.ends_with("/workspace/v1/budget-status") {
+            Some("workspace_budget_http")
+        } else if endpoint.url.ends_with("/workspace/v1/report") {
+            Some("workspace_report_http")
+        } else {
+            None
+        };
+        let started = Instant::now();
         let cancelled = std::sync::Arc::new(tokio::sync::Notify::new());
         let signal = std::sync::Arc::clone(&cancelled);
         cancel.on_cancel(move || signal.notify_one());
@@ -572,7 +611,17 @@ impl Client {
                 () = cancelled.notified() => Err(failure(503, "workspace_timeout")),
                 result = request => result
                     .map_err(|_| failure(503, "workspace_timeout"))?
-                    .map_err(|_| failure(503, "workspace_connection_failed")),
+                    .map_err(|error| {
+                        if let Some(stage) = report_stage {
+                            eprintln!(
+                                "team_budget_transport_failed stage={stage} elapsed_ms={} transport={:?} may_have_dispatched={}",
+                                started.elapsed().as_millis(),
+                                error.kind(),
+                                error.may_have_dispatched()
+                            );
+                        }
+                        failure(503, "workspace_connection_failed")
+                    }),
             }
         })?;
         if !(200..300).contains(&status) {
@@ -603,6 +652,13 @@ pub(super) fn host_failure(error: ResponseError) -> Failure {
 
 pub(super) fn failure(status: u16, code: &str) -> (u16, String) {
     (status, code.into())
+}
+
+fn budget_stage_failed(stage: &str, started: Instant, cause: &str, status: Option<u16>) {
+    eprintln!(
+        "team_budget_stage_failed stage={stage} elapsed_ms={} cause={cause} status={status:?}",
+        started.elapsed().as_millis()
+    );
 }
 
 fn budget_failure((status, _): (u16, String)) -> Denied {
