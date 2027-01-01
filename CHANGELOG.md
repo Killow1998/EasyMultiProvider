@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## 0.18.2 (2027-01-01)
+
+### 中文
+
+**本机应用与密钥**
+
+- **不打开网页也能使用 EMP。** 本机可信应用可复用当前会话来管理服务和调用模型。内置 Skill 已同步更新。
+- **「应用授权」改为「EMP Key」。** 在「设置 → 通用」创建密钥，默认仅允许调用模型。获得管理权限的客户端可更改设置，允许迁移时还能导出登录凭据和 API 密钥。旧授权保留原有权限。
+- **撤销密钥或本机会话失效后，已连接的客户端不能再用它发起新请求。** 同名授权可按权限和短标识区分。不同客户端使用各自的密钥导出时，确认码不再相互覆盖。
+
+**本机存储与年度回顾**
+
+- **减少新增调用记录的占用。** 不再重复保存部分空字段，续接索引只记录有关联的请求。已有调用明细会保留。
+- **正常退出时按需整理用量账本。** 首次整理大账本可能需要一些时间。在「设置 → 本机存储」可查看整理状态和上次释放的空间。
+- **每年 1 月 1 日至 10 日，在「统计」乘坐年度列车。** 默认回顾上一年，可直接跳到详细总览、打印或保存年度车票。回顾只读取本机用量，不读取对话正文。
+
+### English
+
+**Local apps and keys**
+
+- **Use EMP without opening a browser.** Trusted apps on this computer can reuse your local session to manage services and call models. The built-in Skill describes both workflows.
+- **EMP Keys replace app authorizations.** Create a key in Settings → General. Keys allow model calls by default. Management access also lets clients change settings and, when migration is allowed, export logins and API keys. Existing authorizations keep their permissions.
+- **Revoked keys and expired or replaced sessions no longer allow new requests on open connections.** Use the permission and short ID to distinguish entries with the same name. Clients using separate keys no longer overwrite each other’s export confirmations.
+
+**Local storage and annual recap**
+
+- **New call records take up less space.** EMP omits unused optional fields and only indexes continuation retries that reference another call. Existing call details are preserved.
+- **EMP optimizes the usage ledger when needed on normal quit.** The first pass may take longer for a large ledger. Settings → Storage shows the status and how much space the last pass freed.
+- **Take the annual train ride in Statistics from January 1 through 10.** The recap opens to the previous year. Skip to the detailed overview, print it or save your ticket. It uses local usage records, not conversation content.
+
 ## 0.18.1 (2026-12-31)
 
 ### 中文
